@@ -55,6 +55,16 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
     defaultSaveLocation: 'device-picker',
     confirmCloseUnsaved: true,
     preserveFormatOnCtrlS: true,
+    confirmBeforeOverwriteOriginal: false,
+    keepRecoveryBackupOnOverwrite: true,
+    preserveUnsupportedPsdData: true,
+    embedXmpProjectInPsd: true,
+    exportPsdNativeLayers: true,
+    psdCompression: 'rle',
+    autoComparePsdComposite: true,
+    warnOnMissingFonts: true,
+    iccProfilePolicy: 'preserve',
+    showCompatibilityReportOnImport: true,
   },
   guidesAndGrids: {
     showRulers: true,
@@ -248,6 +258,7 @@ export async function loadAutosaveDocuments(): Promise<DocumentState[]> {
       req.onerror = () => rej(req.error);
     });
     const out: DocumentState[] = [];
+    const seenIds = new Set<string>();
     for (const r of rows) {
       if (!r.dirty) continue;
       let doc: DocumentState;
@@ -264,6 +275,8 @@ export async function loadAutosaveDocuments(): Promise<DocumentState[]> {
       } else {
         continue;
       }
+      if (seenIds.has(doc.id)) continue;
+      seenIds.add(doc.id);
       if (doc.history.length === 0) {
         doc.history = [{
           id: `hist_rec_${Date.now()}_${out.length}`,

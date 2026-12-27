@@ -445,6 +445,23 @@ export interface Layer {
     sourceMime?: string;
   };
   tiledSource?: TiledImageSourceMeta;
+  /** Preserved non-destructive source metadata from genuine Adobe Photoshop PSD/PSB imports */
+  psdSourceMeta?: {
+    originalBlendMode?: string;
+    originalFontName?: string;
+    originalFontMissing?: boolean;
+    unsupportedFeatures?: string[];
+    smartObjectId?: string;
+    smartObjectExternal?: boolean;
+    smartObjectFilters?: string[];
+    hasOriginalAdjustment?: boolean;
+    originalAdjustmentType?: string;
+    preservedAsRaster?: boolean;
+    userMaskDensity?: number;
+    userMaskFeather?: number;
+    vectorMaskFeather?: number;
+    layerColor?: string;
+  };
 }
 
 export interface TiledImageSourceMeta {
@@ -690,6 +707,19 @@ export interface DocumentState {
   rotation: number; // view rotation degrees
   createdAt: number;
   updatedAt: number;
+  /** Embedded raw ICC color profile bytes (base64) preserved across PSD/PSB round-trips */
+  iccProfileBytesBase64?: string;
+  /** Preserved Photoshop alpha channel names */
+  alphaChannelNames?: string[];
+  /** Preserved Photoshop compatibility summary for non-destructive warnings & reports */
+  psdCompatibility?: {
+    sourceFormat?: string;
+    importedAt?: number;
+    missingFonts?: string[];
+    originalColorModeCode?: number;
+    warnings?: string[];
+    unsupportedFeatures?: Array<{ layerName: string; feature: string; preservation: string }>;
+  };
 }
 
 export type ToolId =
@@ -872,6 +902,16 @@ export interface AppPreferences {
     defaultSaveLocation: string;
     confirmCloseUnsaved?: boolean;
     preserveFormatOnCtrlS?: boolean;
+    confirmBeforeOverwriteOriginal?: boolean;
+    keepRecoveryBackupOnOverwrite?: boolean;
+    preserveUnsupportedPsdData?: boolean;
+    embedXmpProjectInPsd?: boolean;
+    exportPsdNativeLayers?: boolean;
+    psdCompression?: 'rle' | 'zip';
+    autoComparePsdComposite?: boolean;
+    warnOnMissingFonts?: boolean;
+    iccProfilePolicy?: 'preserve' | 'convert-to-working' | 'ask';
+    showCompatibilityReportOnImport?: boolean;
   };
   guidesAndGrids: {
     showRulers: boolean;

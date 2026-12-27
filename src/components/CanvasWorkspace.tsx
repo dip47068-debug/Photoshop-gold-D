@@ -5339,13 +5339,13 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
           hitLayers,
         });
       }}
-      className="relative flex-1 bg-[#141518] overflow-hidden flex items-center justify-center select-none"
+      className="relative flex-1 bg-[#1e1e1e] overflow-hidden flex items-center justify-center select-none"
     >
       {/* Interactive Rulers (Drag from Top or Left Ruler to Create a New Guide) */}
       {preferences.guidesAndGrids.showRulers && (
         <>
           <div
-            className="absolute top-0 left-0 w-5 h-5 bg-[#232323] border-r border-b border-[#3a3a3a] z-30 flex items-center justify-center text-[8px] font-mono text-[#a3a3a3]"
+            className="absolute top-0 left-0 w-4 h-4 bg-[#252525] border-r border-b border-[#3a3a3a] z-30 flex items-center justify-center text-[7px] font-mono text-[#a3a3a3]"
             title="Units"
           >
             {preferences.guidesAndGrids.units}
@@ -5353,17 +5353,17 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
           <div
             onPointerDown={(e) => startRulerGuideDrag('horizontal', e)}
             title="Drag down from top ruler to create a horizontal guide"
-            className="absolute top-0 left-5 right-0 h-5 bg-[#232323] border-b border-[#3a3a3a] z-30 flex items-end justify-between px-4 text-[9px] font-mono text-[#c4c4c4] cursor-row-resize hover:bg-[#2c2c2c] transition-colors"
+            className="absolute top-0 left-4 right-0 h-4 bg-[#252525] border-b border-[#3a3a3a] z-30 flex items-end justify-between px-3 text-[8px] font-mono text-[#bcbcbc] cursor-row-resize hover:bg-[#2f2f2f] transition-colors"
             style={{
               backgroundImage:
-                'repeating-linear-gradient(to right, rgba(255,255,255,0.28) 0 1px, transparent 1px 10px), repeating-linear-gradient(to right, rgba(255,255,255,0.5) 0 1px, transparent 1px 50px)',
-              backgroundSize: '100% 4px, 100% 8px',
+                'repeating-linear-gradient(to right, rgba(255,255,255,0.28) 0 1px, transparent 1px 10px), repeating-linear-gradient(to right, rgba(255,255,255,0.48) 0 1px, transparent 1px 50px)',
+              backgroundSize: '100% 3px, 100% 7px',
               backgroundPosition: 'bottom left',
               backgroundRepeat: 'no-repeat',
             }}
           >
             {[0, 0.2, 0.4, 0.6, 0.8, 1].map((frac) => (
-              <span key={frac} className="tabular-nums pointer-events-none leading-none pb-1.5 drop-shadow-[0_1px_1px_rgba(0,0,0,0.85)]">
+              <span key={frac} className="tabular-nums pointer-events-none leading-none pb-1 drop-shadow-[0_1px_1px_rgba(0,0,0,0.85)]">
                 {formatRulerTick(doc.width * frac, doc.width)}
               </span>
             ))}
@@ -5371,17 +5371,17 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
           <div
             onPointerDown={(e) => startRulerGuideDrag('vertical', e)}
             title="Drag right from left ruler to create a vertical guide"
-            className="absolute top-5 left-0 bottom-0 w-5 bg-[#232323] border-r border-[#3a3a3a] z-30 flex flex-col items-end justify-between py-4 text-[9px] font-mono text-[#c4c4c4] cursor-col-resize hover:bg-[#2c2c2c] transition-colors"
+            className="absolute top-4 left-0 bottom-0 w-4 bg-[#252525] border-r border-[#3a3a3a] z-30 flex flex-col items-end justify-between py-3 text-[8px] font-mono text-[#bcbcbc] cursor-col-resize hover:bg-[#2f2f2f] transition-colors"
             style={{
               backgroundImage:
-                'repeating-linear-gradient(to bottom, rgba(255,255,255,0.28) 0 1px, transparent 1px 10px), repeating-linear-gradient(to bottom, rgba(255,255,255,0.5) 0 1px, transparent 1px 50px)',
-              backgroundSize: '4px 100%, 8px 100%',
+                'repeating-linear-gradient(to bottom, rgba(255,255,255,0.28) 0 1px, transparent 1px 10px), repeating-linear-gradient(to bottom, rgba(255,255,255,0.48) 0 1px, transparent 1px 50px)',
+              backgroundSize: '3px 100%, 7px 100%',
               backgroundPosition: 'top right',
               backgroundRepeat: 'no-repeat',
             }}
           >
             {[0, 0.25, 0.5, 0.75, 1].map((frac) => (
-              <span key={frac} className="tabular-nums -rotate-90 pointer-events-none leading-none pr-1.5 drop-shadow-[0_1px_1px_rgba(0,0,0,0.85)]">
+              <span key={frac} className="tabular-nums -rotate-90 pointer-events-none leading-none pr-1 drop-shadow-[0_1px_1px_rgba(0,0,0,0.85)]">
                 {formatRulerTick(doc.height * frac, doc.height)}
               </span>
             ))}

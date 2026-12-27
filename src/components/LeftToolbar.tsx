@@ -22,7 +22,7 @@ interface LeftToolbarProps {
  * Matches the silhouettes, visual weight, and proportions of the uploaded toolbar design.
  */
 function PsIcon({ toolId, slotId }: { toolId: ToolId; slotId: string }) {
-  const base = 'w-[18px] h-[18px] shrink-0';
+  const base = 'w-[15px] h-[15px] shrink-0';
 
   switch (toolId) {
     case 'move':
@@ -533,9 +533,9 @@ const CornerTriangle: React.FC<{ onClick: (e: React.MouseEvent) => void }> = ({ 
   <span
     onClick={onClick}
     title="More tools in group"
-    className="absolute right-[2px] bottom-[2px] w-[6px] h-[6px] flex items-end justify-end opacity-75 hover:opacity-100"
+    className="absolute right-[1px] bottom-[1px] w-[5px] h-[5px] flex items-end justify-end opacity-70 hover:opacity-100"
   >
-    <svg viewBox="0 0 6 6" className="w-[5px] h-[5px]" fill="currentColor">
+    <svg viewBox="0 0 6 6" className="w-[4.5px] h-[4.5px]" fill="currentColor">
       <polygon points="6,1 6,6 1,6" />
     </svg>
   </span>
@@ -568,7 +568,7 @@ const LeftToolbarInner: React.FC<LeftToolbarProps> = ({
       : toolbarMode === 'single'
       ? false
       : manualDoubleColumn ?? autoDoubleColumn;
-  const isCompactHeight = (viewportHeight ?? (typeof window !== 'undefined' ? window.innerHeight : 900)) < 720;
+  const isCompactHeight = (viewportHeight ?? (typeof window !== 'undefined' ? window.innerHeight : 900)) < 800;
   const [flyout, setFlyout] = useState<{ slotId: string; top: number; left: number } | null>(null);
   const [allToolsMenu, setAllToolsMenu] = useState<{ top: number; left: number } | null>(null);
   const [floatingPos, setFloatingPos] = useState<{ x: number; y: number } | null>(null);
@@ -690,21 +690,21 @@ const LeftToolbarInner: React.FC<LeftToolbarProps> = ({
           : undefined
       }
       className={`${
-        doubleColumn ? 'w-[68px]' : 'w-[40px]'
+        doubleColumn ? 'w-[58px]' : 'w-[34px]'
       } ${
         floatingPos
-          ? 'fixed z-40 rounded-[3px] border border-[#222222] shadow-2xl'
-          : 'shrink-0 z-30 relative border-r border-[#222222]'
-      } bg-[#3d3d3d] flex flex-col items-center select-none transition-[width] duration-150`}
+          ? 'fixed z-40 rounded-[3px] border border-[#1c1c1c] shadow-2xl'
+          : 'shrink-0 z-30 relative border-r border-[#1c1c1c]'
+      } bg-[#2b2b2b] flex flex-col items-center select-none transition-[width] duration-150`}
     >
       {/* Top Photoshop collapse / column-toggle chevron bar */}
-      <div className="w-full h-[14px] bg-[#2f2f2f] border-b border-[#242424] flex items-center justify-between px-1 shrink-0">
+      <div className="w-full h-[12px] bg-[#242424] border-b border-[#1c1c1c] flex items-center justify-between px-1 shrink-0">
         {floatingPos ? (
           <button
             type="button"
             onClick={() => setFloatingPos(null)}
             title="Dock Toolbar Left"
-            className="text-[9px] text-[#b0b0b0] hover:text-white leading-none"
+            className="text-[8px] text-[#b0b0b0] hover:text-white leading-none"
           >
             ⇤
           </button>
@@ -715,7 +715,7 @@ const LeftToolbarInner: React.FC<LeftToolbarProps> = ({
           type="button"
           onClick={() => setManualDoubleColumn(!doubleColumn)}
           title={doubleColumn ? 'Switch to Single-Column Toolbar' : 'Switch to Double-Column Toolbar'}
-          className="text-[10px] leading-none text-[#a8a8a8] hover:text-white tracking-tighter px-0.5"
+          className="text-[9px] leading-none text-[#a8a8a8] hover:text-white tracking-tighter px-0.5"
         >
           {doubleColumn ? '«' : '»'}
         </button>
@@ -726,11 +726,11 @@ const LeftToolbarInner: React.FC<LeftToolbarProps> = ({
         onPointerDown={handleGripPointerDown}
         onDoubleClick={() => setFloatingPos(null)}
         title={floatingPos ? 'Drag to move toolbar (double-click to dock)' : 'Drag to float & move toolbar anywhere'}
-        className="w-full h-[11px] bg-[#3d3d3d] border-b border-[#2f2f2f] flex items-center justify-center cursor-grab active:cursor-grabbing shrink-0"
+        className="w-full h-[8px] bg-[#2b2b2b] border-b border-[#222222] flex items-center justify-center cursor-grab active:cursor-grabbing shrink-0"
       >
-        <div className="flex items-center gap-[2px] opacity-45">
-          {Array.from({ length: doubleColumn ? 10 : 7 }).map((_, idx) => (
-            <span key={idx} className="w-[1px] h-[5px] bg-[#161616] border-r border-[#636363]" />
+        <div className="flex items-center gap-[2px] opacity-40">
+          {Array.from({ length: doubleColumn ? 9 : 6 }).map((_, idx) => (
+            <span key={idx} className="w-[1px] h-[4px] bg-[#161616] border-r border-[#555555]" />
           ))}
         </div>
       </div>
@@ -742,8 +742,8 @@ const LeftToolbarInner: React.FC<LeftToolbarProps> = ({
           setAllToolsMenu(null);
         }}
         className={`${
-          doubleColumn ? 'grid grid-cols-2 gap-[2px] px-[3px]' : 'flex flex-col items-center gap-[1px] px-[3px]'
-        } w-full pt-[3px] pb-[2px] overflow-y-auto flex-1 min-h-0 scrollbar-none`}
+          doubleColumn ? 'grid grid-cols-2 gap-[1px] px-[2px]' : 'flex flex-col items-center gap-[1px] px-[2px]'
+        } w-full pt-[2px] pb-[2px] overflow-y-auto flex-1 min-h-0 scrollbar-none`}
       >
         {TOOL_SLOTS.map((slot) => {
           const currentToolId = slotSelections[slot.id] ?? slot.tools[0].id;
@@ -777,10 +777,10 @@ const LeftToolbarInner: React.FC<LeftToolbarProps> = ({
                     else openFlyoutForElement(slot, e.currentTarget);
                   }
                 }}
-                className={`relative w-[32px] ${isCompactHeight ? 'h-[23px]' : 'h-[27px]'} rounded-[3px] flex items-center justify-center transition-colors border ${
+                className={`relative w-[26px] ${isCompactHeight ? 'h-[20px]' : 'h-[23px]'} rounded-[2px] flex items-center justify-center transition-colors border ${
                   isActive
-                    ? 'bg-[#282828] border-[#666666]/80 text-[#f2f2f2] shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)]'
-                    : 'border-transparent text-[#d4d4d4] hover:bg-[#313131] hover:text-white'
+                    ? 'bg-[#1f1f1f] border-[#5f5f5f]/90 text-[#f5f5f5] shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)]'
+                    : 'border-transparent text-[#d0d0d0] hover:bg-[#383838] hover:text-white'
                 }`}
               >
                 <PsIcon toolId={currentToolId} slotId={slot.id} />
@@ -812,9 +812,9 @@ const LeftToolbarInner: React.FC<LeftToolbarProps> = ({
               setFlyout(null);
               setAllToolsMenu((prev) => (prev ? null : { top, left: rect.right + 4 }));
             }}
-            className="relative w-[32px] h-[22px] rounded-[3px] flex items-center justify-center text-[#d4d4d4] hover:bg-[#313131] hover:text-white border border-transparent"
+            className="relative w-[26px] h-[18px] rounded-[2px] flex items-center justify-center text-[#d0d0d0] hover:bg-[#383838] hover:text-white border border-transparent"
           >
-            <svg viewBox="0 0 20 20" className="w-[16px] h-[16px]" fill="currentColor">
+            <svg viewBox="0 0 20 20" className="w-[14px] h-[14px]" fill="currentColor">
               <circle cx="5" cy="10" r="1.55" />
               <circle cx="10" cy="10" r="1.55" />
               <circle cx="15" cy="10" r="1.55" />
@@ -911,17 +911,17 @@ const LeftToolbarInner: React.FC<LeftToolbarProps> = ({
       )}
 
       {/* Authentic Photoshop Default/Swap Row + Overlapping FG/BG Swatches + Mask Mode */}
-      <div className="flex flex-col items-center gap-[5px] pt-[5px] pb-[6px] border-t border-[#2c2c2c] w-full shrink-0">
+      <div className="flex flex-col items-center gap-[4px] pt-[4px] pb-[5px] border-t border-[#222222] w-full shrink-0">
         {/* Default (D) & Swap (X) row above swatches */}
-        <div className="w-[32px] h-[11px] flex items-center justify-between px-[1px]">
+        <div className="w-[26px] h-[10px] flex items-center justify-between px-[1px]">
           <button
             type="button"
             title="Default Foreground and Background Colors (D)"
             onClick={onResetColors}
-            className="relative w-[10px] h-[10px] flex items-center justify-center opacity-90 hover:opacity-100"
+            className="relative w-[9px] h-[9px] flex items-center justify-center opacity-90 hover:opacity-100"
           >
-            <span className="absolute right-0 bottom-0 w-[6px] h-[6px] bg-[#ececec] border border-[#242424]" />
-            <span className="absolute left-0 top-0 w-[6px] h-[6px] bg-[#121212] border border-[#cfcfcf]" />
+            <span className="absolute right-0 bottom-0 w-[5px] h-[5px] bg-[#ececec] border border-[#242424]" />
+            <span className="absolute left-0 top-0 w-[5px] h-[5px] bg-[#121212] border border-[#cfcfcf]" />
           </button>
           <button
             type="button"
@@ -929,7 +929,7 @@ const LeftToolbarInner: React.FC<LeftToolbarProps> = ({
             onClick={onSwapColors}
             className="text-[#cfcfcf] hover:text-white flex items-center justify-center"
           >
-            <svg viewBox="0 0 12 12" className="w-[10px] h-[10px]" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+            <svg viewBox="0 0 12 12" className="w-[9px] h-[9px]" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
               <path d="M2.5 3.5H8a1.5 1.5 0 0 1 1.5 1.5v4.5" />
               <path d="M4.2 1.8L2.2 3.5l2 1.7" />
               <path d="M7.8 7.8l1.7 2 1.7-2" />
@@ -938,19 +938,19 @@ const LeftToolbarInner: React.FC<LeftToolbarProps> = ({
         </div>
 
         {/* Overlapping FG / BG Color Swatches */}
-        <div className="relative w-[32px] h-[29px]">
+        <div className="relative w-[26px] h-[24px]">
           <button
             type="button"
             title={`Background Color (${backgroundColor})`}
             onClick={() => onOpenColorPicker('bg')}
-            className="absolute right-0 bottom-0 w-[19px] h-[19px] border border-[#d6d6d6] ring-1 ring-[#1c1c1c]"
+            className="absolute right-0 bottom-0 w-[16px] h-[16px] border border-[#d6d6d6] ring-1 ring-[#1c1c1c]"
             style={{ backgroundColor }}
           />
           <button
             type="button"
             title={`Foreground Color (${foregroundColor})`}
             onClick={() => onOpenColorPicker('fg')}
-            className="absolute left-0 top-0 w-[19px] h-[19px] border border-[#f2f2f2] ring-1 ring-[#1c1c1c] z-10"
+            className="absolute left-0 top-0 w-[16px] h-[16px] border border-[#f2f2f2] ring-1 ring-[#1c1c1c] z-10"
             style={{ backgroundColor: foregroundColor }}
           />
         </div>
@@ -961,22 +961,22 @@ const LeftToolbarInner: React.FC<LeftToolbarProps> = ({
           disabled={!hasActiveLayerMask}
           title={hasActiveLayerMask ? 'Toggle Layer Mask Editing Mode' : 'Select a layer with a mask to edit mask'}
           onClick={onToggleEditMask}
-          className={`w-[32px] h-[20px] rounded-[3px] flex items-center justify-center border transition-colors ${
+          className={`w-[26px] h-[18px] rounded-[2px] flex items-center justify-center border transition-colors ${
             !hasActiveLayerMask
               ? 'border-transparent text-[#6f6f6f] cursor-not-allowed'
               : editingMask
-              ? 'border-[#666666]/80 bg-[#282828] text-white'
-              : 'border-transparent text-[#cfcfcf] hover:bg-[#313131] hover:text-white'
+              ? 'border-[#5f5f5f]/90 bg-[#1f1f1f] text-white'
+              : 'border-transparent text-[#cfcfcf] hover:bg-[#383838] hover:text-white'
           }`}
         >
-          <svg viewBox="0 0 20 20" className="w-[15px] h-[15px]" fill="none" stroke="currentColor" strokeWidth="1.4">
+          <svg viewBox="0 0 20 20" className="w-[14px] h-[14px]" fill="none" stroke="currentColor" strokeWidth="1.4">
             <rect x="3" y="4.5" width="14" height="11" rx="0.8" />
             <circle cx="10" cy="10" r="3" />
           </svg>
         </button>
 
-        {/* Bottom screen divider lines matching uploaded Photoshop toolbar */}
-        <div className="w-[18px] h-[2px] bg-[#b5b5b5]/80 rounded-full mt-[1px]" />
+        {/* Bottom screen divider line */}
+        <div className="w-[14px] h-[1.5px] bg-[#9a9a9a]/75 rounded-full" />
       </div>
     </aside>
   );

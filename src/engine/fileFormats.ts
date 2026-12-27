@@ -1,7 +1,8 @@
-import { readPsd, writePsd, Layer as PsdLayer } from 'ag-psd';
+import { initializeCanvas, readPsd, writePsd, Layer as PsdLayer } from 'ag-psd';
 import { jsPDF } from 'jspdf';
 import { DocumentState, Layer, PixelBuffer } from './types';
 import {
+  compositeLayersHeadless,
   createPixelBuffer,
   defaultTransform,
   getLayerBounds,
@@ -20,10 +21,52 @@ import { clearAllMemoryPools } from './memoryPool';
 import { clampDpi } from './units';
 import { buildVectorPathSvgD } from './bezierEngine';
 import { BROWSER_SINGLE_CANVAS_MAX_DIM, BROWSER_SINGLE_CANVAS_MAX_PIXELS, detectBrowserCanvasLimits } from './largeFormatEngine';
+import {
+  CompositeComparisonMetrics,
+  FileInspectionSummary,
+  PsdCompatibilityReport,
+  UnsupportedFeatureEntry,
+  buildPsdVectorFillForLayer,
+  buildPsdVectorMaskForShape,
+  comparePixelBuffers,
+  detectInstalledFonts,
+  detectUnicodeScripts,
+  extractIccProfileSummary,
+  hexToPsdColor,
+  mapAdjustmentParamsToPsd,
+  mapAnchorsToPsdVectorMask,
+  mapLayerStylesToPsdEffects,
+  mapNativeBlendModeToPsd,
+  mapNativeColorModeToPsd,
+  mapPsdAdjustmentToParams,
+  mapPsdBlendModeToNative,
+  mapPsdColorMode,
+  mapPsdEffectsToLayerStyles,
+  mapPsdVectorMaskToAnchors,
+  mapTextStyleFromPsd,
+  psdColorToHex,
+  summarizeDocumentLayers,
+} from './psdCompatibility';
+
+export interface PsdImportOptions {
+  preserveUnsupportedData?: boolean;
+  autoCompareComposite?: boolean;
+  warnOnMissingFonts?: boolean;
+  iccProfilePolicy?: 'preserve' | 'convert-to-working' | 'ask';
+  workingColorProfile?: string;
+}
+
+export interface PsdExportOptions {
+  embedXmp?: boolean;
+  exportNativeLayers?: boolean;
+  compression?: 'rle' | 'zip';
+  generateThumbnail?: boolean;
+}
 
 export interface PsdImportReport {
   document: DocumentState;
   warnings: string[];
+  compatibility?: PsdCompatibilityReport;
 }
 
 // Encode PixelBuffer to 32-bit uncompressed BMP binary
@@ -186,23 +229,25 @@ function packBitsDecode(bytes: Uint8Array, offset: number, byteLength: number, m
   return new Uint8Array(out);
 }
 
-// Encode uncompressed or PackBits RGBA TIFF (Little-Endian) with DPI resolution tags & optional unmerged Tag 37724
+// Encode uncompressed or PackBits RGBA TIFF (Little-Endian) with DPI resolution tags, optional ICC profile (Tag 34675), & optional unmerged Tag 37724
 export function encodeTIFF(
   buf: PixelBuffer,
   embeddedLayersJson?: string,
-  options: { dpi?: number; compression?: 'none' | 'packbits' } = {}
+  options: { dpi?: number; compression?: 'none' | 'packbits'; iccProfileBytes?: Uint8Array } = {}
 ): Uint8Array {
   const { width, height, data } = buf;
   const safeDpi = Math.max(1, Math.round(clampDpi(options.dpi ?? 72)));
   const usePackBits = options.compression === 'packbits';
   const stripPayload = usePackBits ? packBitsEncode(data) : data;
+  const iccPayload = options.iccProfileBytes && options.iccProfileBytes.length > 0 ? options.iccProfileBytes : null;
   const tagPayload = embeddedLayersJson ? encodeUtf8Bytes(LAYERED_MAGIC + embeddedLayersJson) : null;
   const ifdOffset = 8 + stripPayload.length;
-  const numTags = tagPayload ? 14 : 13;
+  const numTags = 13 + (iccPayload ? 1 : 0) + (tagPayload ? 1 : 0);
   const ifdSize = 2 + numTags * 12 + 4;
   const extraOffset = ifdOffset + ifdSize;
   const extraSize = 24; // 8 bytes BitsPerSample [8,8,8,8] + 8 bytes XResolution + 8 bytes YResolution
-  const payloadOffset = extraOffset + extraSize;
+  const iccOffset = extraOffset + extraSize;
+  const payloadOffset = iccOffset + (iccPayload ? iccPayload.length : 0);
   const totalSize = payloadOffset + (tagPayload ? tagPayload.length : 0);
   const out = new Uint8Array(totalSize);
   const view = new DataView(out.buffer);
@@ -228,6 +273,9 @@ export function encodeTIFF(
   view.setUint32(extraOffset + 16, safeDpi, true);
   view.setUint32(extraOffset + 20, 1, true);
 
+  if (iccPayload) {
+    out.set(iccPayload, iccOffset);
+  }
   if (tagPayload) {
     out.set(tagPayload, payloadOffset);
   }
@@ -257,6 +305,10 @@ export function encodeTIFF(
   writeTag(283, 5, 1, extraOffset + 16); // YResolution
   writeTag(296, 3, 1, 2); // ResolutionUnit = inches
   writeTag(338, 3, 1, 2); // ExtraSamples = Unassociated alpha
+  if (iccPayload) {
+    // Standard ICC Profile Tag (34675 / 0x8773), type UNDEFINED (7)
+    writeTag(34675, 7, iccPayload.length, iccOffset);
+  }
   if (tagPayload) {
     // Standard Adobe Photoshop ImageSourceData tag (37724 / 0x935C) storing unmerged layer data
     writeTag(37724, 1, tagPayload.length, payloadOffset);
@@ -266,23 +318,42 @@ export function encodeTIFF(
   return out;
 }
 
-// Decode Grayscale/RGB/RGBA 8-bit & 16-bit TIFF (Uncompressed or PackBits, Little-Endian or Big-Endian)
-export function decodeTIFF(bytes: Uint8Array): PixelBuffer {
-  const le = bytes[0] === 0x49 && bytes[1] === 0x49;
-  const be = bytes[0] === 0x4d && bytes[1] === 0x4d;
-  if (!le && !be) throw new Error('Invalid TIFF header');
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (view.getUint16(2, le) !== 42) throw new Error('Invalid TIFF magic number');
+export interface TiffMetadata {
+  width: number;
+  height: number;
+  dpi: number;
+  colorMode: 'RGB' | 'CMYK' | 'Grayscale';
+  bitDepth: 8 | 16 | 32;
+  compression: number;
+  hasAlpha: boolean;
+  pageCount: number;
+  iccProfileBytes?: Uint8Array;
+  iccProfileName?: string;
+}
 
-  const ifdOffset = view.getUint32(4, le);
+function decodeTiffIfdPage(
+  bytes: Uint8Array,
+  view: DataView,
+  le: boolean,
+  ifdOffset: number
+): { buffer: PixelBuffer; meta: Omit<TiffMetadata, 'pageCount'>; nextIfdOffset: number } {
   const count = view.getUint16(ifdOffset, le);
-
-  let width = 0, height = 0, compression = 1, samplesPerPixel = 3, bitsPerSample = 8;
+  let width = 0;
+  let height = 0;
+  let compression = 1;
+  let samplesPerPixel = 3;
+  let bitsPerSample = 8;
+  let photometric = 2; // 0=WhiteIsZero, 1=BlackIsZero, 2=RGB, 5=CMYK
+  let sampleFormat = 1; // 1=uint, 2=int, 3=float
+  let resolutionUnit = 2; // 2=inches, 3=cm
+  let xRes = 72;
+  let iccProfileBytes: Uint8Array | undefined;
   let stripOffsets: number[] = [];
   let stripCounts: number[] = [];
 
   for (let i = 0; i < count; i++) {
     const entry = ifdOffset + 2 + i * 12;
+    if (entry + 12 > bytes.length) break;
     const tag = view.getUint16(entry, le);
     const type = view.getUint16(entry + 2, le);
     const cnt = view.getUint32(entry + 4, le);
@@ -295,18 +366,37 @@ export function decodeTIFF(bytes: Uint8Array): PixelBuffer {
       }
       return cnt === 1 ? view.getUint32(valOffset, le) : view.getUint32(view.getUint32(valOffset, le) + idx * 4, le);
     };
+    const readRational = () => {
+      const off = view.getUint32(valOffset, le);
+      if (off + 8 > bytes.length) return 72;
+      const num = view.getUint32(off, le);
+      const den = view.getUint32(off + 4, le);
+      return den > 0 ? num / den : 72;
+    };
 
     if (tag === 256) width = readVal();
     else if (tag === 257) height = readVal();
     else if (tag === 258) bitsPerSample = readVal(0) || 8;
     else if (tag === 259) compression = readVal();
+    else if (tag === 262) photometric = readVal();
     else if (tag === 277) samplesPerPixel = readVal();
-    else if (tag === 273) {
+    else if (tag === 282 && type === 5) xRes = readRational();
+    else if (tag === 296) resolutionUnit = readVal();
+    else if (tag === 339) sampleFormat = readVal(0) || 1;
+    else if (tag === 34675 && cnt > 0) {
+      const off = cnt <= 4 ? valOffset : view.getUint32(valOffset, le);
+      if (off + cnt <= bytes.length) {
+        iccProfileBytes = bytes.slice(off, off + cnt);
+      }
+    } else if (tag === 273) {
       stripOffsets = Array.from({ length: cnt }, (_, k) => readVal(k));
     } else if (tag === 279) {
       stripCounts = Array.from({ length: cnt }, (_, k) => readVal(k));
     }
   }
+
+  const nextIfdPtr = ifdOffset + 2 + count * 12;
+  const nextIfdOffset = nextIfdPtr + 4 <= bytes.length ? view.getUint32(nextIfdPtr, le) : 0;
 
   if (compression !== 1 && compression !== 32773) {
     throw new Error(`Compressed TIFF (compression=${compression}) is unsupported; use Uncompressed or PackBits TIFF.`);
@@ -315,8 +405,16 @@ export function decodeTIFF(bytes: Uint8Array): PixelBuffer {
     throw new Error('Malformed TIFF dimensions or strip offsets');
   }
 
+  const dpi = clampDpi(resolutionUnit === 3 ? xRes * 2.54 : xRes || 72);
+  const colorMode: 'RGB' | 'CMYK' | 'Grayscale' =
+    photometric === 5 ? 'CMYK' : photometric === 0 || photometric === 1 ? 'Grayscale' : 'RGB';
+  const bitDepth: 8 | 16 | 32 = bitsPerSample >= 32 ? 32 : bitsPerSample >= 16 ? 16 : 8;
+  const hasAlpha =
+    colorMode === 'CMYK' ? samplesPerPixel >= 5 : colorMode === 'Grayscale' ? samplesPerPixel >= 2 : samplesPerPixel >= 4;
+  const iccSummary = extractIccProfileSummary(iccProfileBytes);
+
   const out = new Uint8ClampedArray(width * height * 4);
-  const bytesPerChannel = bitsPerSample >= 16 ? 2 : 1;
+  const bytesPerChannel = bitsPerSample >= 32 ? 4 : bitsPerSample >= 16 ? 2 : 1;
   const pixelStride = samplesPerPixel * bytesPerChannel;
   let dstIdx = 0;
 
@@ -327,10 +425,18 @@ export function decodeTIFF(bytes: Uint8Array): PixelBuffer {
       compression === 32773
         ? packBitsDecode(bytes, off, len, width * height * pixelStride)
         : bytes.subarray(off, Math.min(bytes.length, off + len));
+    const stripDv = new DataView(stripBytes.buffer, stripBytes.byteOffset, stripBytes.byteLength);
 
     const readChan = (base: number, ch: number): number => {
       const idx = base + ch * bytesPerChannel;
       if (idx + bytesPerChannel > stripBytes.length) return 255;
+      if (bytesPerChannel === 4) {
+        if (sampleFormat === 3) {
+          const fv = stripDv.getFloat32(idx, le);
+          return Number.isFinite(fv) ? Math.max(0, Math.min(255, Math.round(fv * 255))) : 0;
+        }
+        return stripDv.getUint32(idx, le) >>> 24;
+      }
       if (bytesPerChannel === 2) {
         return le ? stripBytes[idx + 1] : stripBytes[idx];
       }
@@ -338,33 +444,100 @@ export function decodeTIFF(bytes: Uint8Array): PixelBuffer {
     };
 
     for (let p = 0; p + pixelStride <= stripBytes.length && dstIdx < out.length; p += pixelStride) {
-      if (samplesPerPixel === 1) {
-        const g = readChan(p, 0);
+      if (colorMode === 'CMYK' && samplesPerPixel >= 4) {
+        const c = readChan(p, 0) / 255;
+        const m = readChan(p, 1) / 255;
+        const y = readChan(p, 2) / 255;
+        const k = readChan(p, 3) / 255;
+        out[dstIdx] = Math.round(255 * (1 - c) * (1 - k));
+        out[dstIdx + 1] = Math.round(255 * (1 - m) * (1 - k));
+        out[dstIdx + 2] = Math.round(255 * (1 - y) * (1 - k));
+        out[dstIdx + 3] = samplesPerPixel >= 5 ? readChan(p, 4) : 255;
+      } else if (colorMode === 'Grayscale') {
+        const rawG = readChan(p, 0);
+        const g = photometric === 0 ? 255 - rawG : rawG;
         out[dstIdx] = g;
         out[dstIdx + 1] = g;
         out[dstIdx + 2] = g;
-        out[dstIdx + 3] = 255;
+        out[dstIdx + 3] = samplesPerPixel >= 2 ? readChan(p, 1) : 255;
       } else {
         out[dstIdx] = readChan(p, 0);
-        out[dstIdx + 1] = readChan(p, 1);
-        out[dstIdx + 2] = readChan(p, 2);
+        out[dstIdx + 1] = samplesPerPixel >= 2 ? readChan(p, 1) : readChan(p, 0);
+        out[dstIdx + 2] = samplesPerPixel >= 3 ? readChan(p, 2) : readChan(p, 0);
         out[dstIdx + 3] = samplesPerPixel >= 4 ? readChan(p, 3) : 255;
       }
       dstIdx += 4;
     }
   }
 
-  return { width, height, data: out };
+  return {
+    buffer: { width, height, data: out },
+    meta: {
+      width,
+      height,
+      dpi,
+      colorMode,
+      bitDepth,
+      compression,
+      hasAlpha,
+      iccProfileBytes,
+      iccProfileName: iccSummary.present ? iccSummary.description : undefined,
+    },
+    nextIfdOffset,
+  };
+}
+
+// Decode Grayscale/RGB/RGBA/CMYK 8-bit, 16-bit & 32-bit float TIFF (Uncompressed or PackBits, Little-Endian or Big-Endian)
+export function decodeTIFF(bytes: Uint8Array): PixelBuffer {
+  const le = bytes[0] === 0x49 && bytes[1] === 0x49;
+  const be = bytes[0] === 0x4d && bytes[1] === 0x4d;
+  if (!le && !be) throw new Error('Invalid TIFF header');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint16(2, le) !== 42) throw new Error('Invalid TIFF magic number');
+  const ifdOffset = view.getUint32(4, le);
+  return decodeTiffIfdPage(bytes, view, le, ifdOffset).buffer;
+}
+
+/** Decode all pages of a single-page or multi-page TIFF along with color mode, bit depth, DPI & ICC profile metadata. */
+export function decodeTIFFAllPages(bytes: Uint8Array, maxPages = 64): { pages: PixelBuffer[]; meta: TiffMetadata } {
+  const le = bytes[0] === 0x49 && bytes[1] === 0x49;
+  const be = bytes[0] === 0x4d && bytes[1] === 0x4d;
+  if (!le && !be) throw new Error('Invalid TIFF header');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint16(2, le) !== 42) throw new Error('Invalid TIFF magic number');
+
+  const pages: PixelBuffer[] = [];
+  const visited = new Set<number>();
+  let ifdOffset = view.getUint32(4, le);
+  let firstMeta: Omit<TiffMetadata, 'pageCount'> | null = null;
+
+  while (ifdOffset > 0 && ifdOffset + 2 <= bytes.length && !visited.has(ifdOffset) && pages.length < maxPages) {
+    visited.add(ifdOffset);
+    const decoded = decodeTiffIfdPage(bytes, view, le, ifdOffset);
+    pages.push(decoded.buffer);
+    if (!firstMeta) firstMeta = decoded.meta;
+    ifdOffset = decoded.nextIfdOffset;
+  }
+
+  if (!firstMeta || pages.length === 0) {
+    throw new Error('TIFF contains no readable image pages');
+  }
+
+  return {
+    pages,
+    meta: { ...firstMeta, pageCount: pages.length },
+  };
 }
 
 /**
  * Decode a TIFF file preserving all unmerged PHOTOSHOP D layers if Tag 37724
- * contains embedded layer metadata; otherwise fall back to flat PixelBuffer.
+ * contains embedded layer metadata; otherwise decode all pages (never silently flattening
+ * multi-page TIFFs) along with DPI, color mode, bit depth, and ICC metadata.
  */
 export function decodeTIFFWithLayers(
   bytes: Uint8Array,
   fileName = 'image.tiff'
-): { document: DocumentState | null; pixels: PixelBuffer | null } {
+): { document: DocumentState | null; pixels: PixelBuffer | null; pages?: PixelBuffer[]; meta?: TiffMetadata; warnings?: string[] } {
   const le = bytes[0] === 0x49 && bytes[1] === 0x49;
   const be = bytes[0] === 0x4d && bytes[1] === 0x4d;
   if (le || be) {
@@ -391,16 +564,89 @@ export function decodeTIFFWithLayers(
         }
       }
     } catch {
-      // Fall through to standard flat TIFF decode
+      // Fall through to standard TIFF decode
     }
   }
-  return { document: null, pixels: decodeTIFF(bytes) };
+  const { pages, meta } = decodeTIFFAllPages(bytes);
+  const warnings: string[] = [];
+  if (meta.colorMode === 'CMYK') {
+    warnings.push('CMYK TIFF detected; RGB preview conversion active while original CMYK color mode metadata is preserved.');
+  }
+  if (meta.bitDepth !== 8) {
+    warnings.push(`${meta.bitDepth}-bit TIFF detected; bit depth is recorded in metadata while editing buffers use 8-bit preview.`);
+  }
+  if (pages.length > 1) {
+    const now = Date.now();
+    const layers: Layer[] = pages.map((pg, idx) => ({
+      id: `layer_tiff_p${idx + 1}_${now}`,
+      name: `TIFF Page ${idx + 1}`,
+      type: 'pixel',
+      visible: idx === pages.length - 1,
+      locked: false,
+      opacity: 100,
+      fillOpacity: 100,
+      blendMode: 'normal',
+      parentId: null,
+      clippingMask: false,
+      transform: defaultTransform(),
+      pixels: pg,
+      styles: {},
+    }));
+    const doc: DocumentState = {
+      id: `doc_tiff_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      name: fileName.replace(/\.(tiff?|btf)$/i, '') || 'TIFF Document',
+      width: meta.width,
+      height: meta.height,
+      dpi: meta.dpi,
+      colorMode: meta.colorMode,
+      bitDepth: meta.bitDepth,
+      colorProfile:
+        meta.iccProfileName ||
+        (meta.colorMode === 'CMYK' ? 'U.S. Web Coated (SWOP) v2' : meta.colorMode === 'Grayscale' ? 'Gray Gamma 2.2' : 'sRGB IEC61966-2.1'),
+      softProofing: meta.colorMode === 'CMYK',
+      iccProfileBytesBase64: meta.iccProfileBytes ? bytesToBase64(meta.iccProfileBytes) : undefined,
+      layers,
+      activeLayerId: layers[layers.length - 1]?.id ?? null,
+      selection: null,
+      lastSelection: null,
+      savedSelections: [],
+      paths: [],
+      activePathId: null,
+      guides: [],
+      slices: [],
+      history: [],
+      historyIndex: 0,
+      dirty: false,
+      zoom: 1,
+      panX: 0,
+      panY: 0,
+      rotation: 0,
+      createdAt: now,
+      updatedAt: now,
+      psdCompatibility: {
+        sourceFormat: 'tiff',
+        importedAt: now,
+        warnings,
+        unsupportedFeatures: [],
+      },
+    };
+    warnings.push(`Multi-page TIFF (${pages.length} pages) imported as ${pages.length} separate layers without flattening.`);
+    return { document: doc, pixels: pages[0], pages, meta, warnings };
+  }
+  return { document: null, pixels: pages[0], pages, meta, warnings };
 }
 
 export async function decodeTiffOrBigTiffFromBlob(
   blob: Blob,
   fileName = 'image.tiff'
-): Promise<{ document: DocumentState | null; pixels: PixelBuffer | null; isBigTiff: boolean; warnings: string[] }> {
+): Promise<{
+  document: DocumentState | null;
+  pixels: PixelBuffer | null;
+  pages?: PixelBuffer[];
+  meta?: TiffMetadata;
+  isBigTiff: boolean;
+  warnings: string[];
+}> {
   const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
   if (isBigTiffBytes(head)) {
     const res = await decodeBigTiffWithLayersFromBlob(blob, fileName);
@@ -408,7 +654,14 @@ export async function decodeTiffOrBigTiffFromBlob(
   }
   const allBytes = new Uint8Array(await blob.arrayBuffer());
   const decoded = decodeTIFFWithLayers(allBytes, fileName);
-  return { ...decoded, isBigTiff: false, warnings: [] };
+  return {
+    document: decoded.document,
+    pixels: decoded.pixels,
+    pages: decoded.pages,
+    meta: decoded.meta,
+    isBigTiff: false,
+    warnings: decoded.warnings || [],
+  };
 }
 
 // Serialize native PHOTOSHOP D (.psd_d) project JSON with base64 pixel/mask buffers
@@ -677,10 +930,370 @@ export function extractLayeredPdfDocument(bytes: Uint8Array, fileName = 'documen
   }
 }
 
-// Import PSD using ag-psd; restores 100% exact unmerged PHOTOSHOP D layers when XMP metadata is present
-export function importPsdBuffer(arrayBuffer: ArrayBuffer, fileName: string): PsdImportReport {
+export interface PdfInspectionReport {
+  hasEditablePhotoshopDLayers: boolean;
+  pageCount: number;
+  widthPt: number;
+  heightPt: number;
+  orientation: 'landscape' | 'portrait';
+  hasEmbeddedImages: boolean;
+  hasFonts: boolean;
+  hasVectorOps: boolean;
+  hasIccProfile: boolean;
+  fontNames: string[];
+  warnings: string[];
+}
+
+/** Inspect PDF structure honestly before importing (never falsely claiming flattened PDFs contain Photoshop layers). */
+export function inspectPdfBytes(bytes: Uint8Array, _fileName = 'document.pdf'): PdfInspectionReport {
+  const sampleLen = Math.min(bytes.length, 512 * 1024);
+  const tailLen = Math.min(bytes.length, 64 * 1024);
+  const headStr = decodeUtf8Bytes(bytes.subarray(0, sampleLen));
+  const tailStr = bytes.length > sampleLen ? decodeUtf8Bytes(bytes.subarray(bytes.length - tailLen)) : '';
+  const combined = headStr + '\n' + tailStr;
+  const hasEditablePhotoshopDLayers = combined.includes('%PSD_D_LAYER_V1_BEGIN');
+
+  const mb = headStr.match(/\/MediaBox\s*\[\s*([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s*\]/);
+  const widthPt = mb ? Math.max(16, Math.round(Math.abs(Number(mb[3]) - Number(mb[1])))) : 612;
+  const heightPt = mb ? Math.max(16, Math.round(Math.abs(Number(mb[4]) - Number(mb[2])))) : 792;
+  const pageMatches = headStr.match(/\/Type\s*\/Page\b(?!s)/g);
+  const countMatch = headStr.match(/\/Count\s+(\d+)/);
+  const pageCount = Math.max(1, pageMatches?.length || (countMatch ? Number(countMatch[1]) : 1));
+  const hasEmbeddedImages = /\/Subtype\s*\/Image\b/.test(headStr) || bytes.some((b, i) => i + 2 < bytes.length && b === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff);
+  const fontMatches = Array.from(headStr.matchAll(/\/BaseFont\s*\/([^\s/<>\[\]()]+)/g)).map((m) => m[1]);
+  const fontNames = Array.from(new Set(fontMatches)).slice(0, 12);
+  const hasFonts = fontNames.length > 0 || /\/Type\s*\/Font\b/.test(headStr);
+  const hasVectorOps = /\s(re|m|l|c)\s/.test(headStr);
+  const hasIccProfile = /\/ICCBased\b/.test(headStr);
+
   const warnings: string[] = [];
-  // Fast header+XMP read first: avoids decoding heavy raster data (and skips Canvas dependency) for native layered PSDs
+  if (!hasEditablePhotoshopDLayers) {
+    warnings.push(
+      'External PDF does not contain Photoshop D editable layer streams. Imported artwork is flattened page content rather than Photoshop-style layers.'
+    );
+  }
+  if (pageCount > 1) {
+    warnings.push(`PDF reports ${pageCount} pages; page 1 raster preview is extracted when no editable layer stream is embedded.`);
+  }
+  return {
+    hasEditablePhotoshopDLayers,
+    pageCount,
+    widthPt,
+    heightPt,
+    orientation: widthPt >= heightPt ? 'landscape' : 'portrait',
+    hasEmbeddedImages,
+    hasFonts,
+    hasVectorOps,
+    hasIccProfile,
+    fontNames,
+    warnings,
+  };
+}
+
+/**
+ * Automatically detect and analyze PSD, PSB, TIFF, BigTIFF, or PDF bytes BEFORE full import
+ * so the app can report dimensions, color mode, bit depth, ICC profile, layer counts, and warnings.
+ */
+export function inspectFileForCompatibility(arrayBuffer: ArrayBuffer, fileName: string): FileInspectionSummary {
+  const bytes = new Uint8Array(arrayBuffer);
+  const ext = fileName.toLowerCase().split('.').pop() || '';
+  const isPsd = bytes.length >= 6 && bytes[0] === 0x38 && bytes[1] === 0x42 && bytes[2] === 0x50 && bytes[3] === 0x53;
+  const isPsb = isPsd && ((bytes[4] << 8) | bytes[5]) === 2;
+  const isPdf = bytes.length >= 5 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
+  const isBigTiff = isBigTiffBytes(bytes.subarray(0, Math.min(16, bytes.length)));
+  const isTiff =
+    !isBigTiff &&
+    bytes.length >= 4 &&
+    ((bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 42 && bytes[3] === 0) ||
+      (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0 && bytes[3] === 42));
+
+  if (isPsd || ext === 'psd' || ext === 'psb') {
+    ensureAgPsdHeadlessImageData();
+    try {
+      const meta = readPsd(arrayBuffer, {
+        skipLayerImageData: true,
+        skipCompositeImageData: true,
+        skipThumbnail: true,
+      });
+      const colorInfo = mapPsdColorMode(meta.colorMode);
+      const icc = extractIccProfileSummary(meta.imageResources?.iccProfile);
+      const resInfo = meta.imageResources?.resolutionInfo;
+      const dpi = clampDpi(
+        resInfo
+          ? resInfo.horizontalResolutionUnit === 'PPCM'
+            ? resInfo.horizontalResolution * 2.54
+            : resInfo.horizontalResolution
+          : 72
+      );
+      let layerCount = 0;
+      let groupCount = 0;
+      let textLayerCount = 0;
+      let adjustmentLayerCount = 0;
+      let smartObjectCount = 0;
+      let maskedLayerCount = 0;
+      let styledLayerCount = 0;
+      const walk = (nodes?: PsdLayer[]) => {
+        if (!nodes) return;
+        for (const n of nodes) {
+          layerCount++;
+          if (Array.isArray(n.children)) {
+            groupCount++;
+            walk(n.children);
+          }
+          if (n.text) textLayerCount++;
+          if (n.adjustment) adjustmentLayerCount++;
+          if (n.placedLayer) smartObjectCount++;
+          if (n.mask || n.vectorMask) maskedLayerCount++;
+          if (n.effects && !n.effects.disabled) styledLayerCount++;
+        }
+      };
+      walk(meta.children);
+      const bitDepth: 8 | 16 | 32 = meta.bitsPerChannel === 32 ? 32 : meta.bitsPerChannel === 16 ? 16 : 8;
+      return {
+        format: isPsb || ext === 'psb' ? 'psb' : 'psd',
+        fileName,
+        byteLength: bytes.byteLength,
+        width: meta.width || 0,
+        height: meta.height || 0,
+        dpi,
+        colorMode: colorInfo.mode,
+        bitDepth,
+        iccProfileName: icc.present ? icc.description : 'None embedded',
+        hasEmbeddedIcc: icc.present,
+        layerCount,
+        groupCount,
+        textLayerCount,
+        adjustmentLayerCount,
+        smartObjectCount,
+        maskedLayerCount,
+        styledLayerCount,
+        pageCount: 1,
+        hasEditableLayers: layerCount > 0,
+        hasSeparableObjects: layerCount > 1,
+        unsupportedFeatures: [],
+        warnings: !colorInfo.exact ? [`Color mode "${colorInfo.label}" maps to ${colorInfo.mode}.`] : [],
+      };
+    } catch (err) {
+      return {
+        format: isPsb ? 'psb' : 'psd',
+        fileName,
+        byteLength: bytes.byteLength,
+        width: 0,
+        height: 0,
+        dpi: 72,
+        colorMode: 'RGB',
+        bitDepth: 8,
+        iccProfileName: 'Unknown',
+        hasEmbeddedIcc: false,
+        layerCount: 0,
+        groupCount: 0,
+        textLayerCount: 0,
+        adjustmentLayerCount: 0,
+        smartObjectCount: 0,
+        maskedLayerCount: 0,
+        styledLayerCount: 0,
+        pageCount: 1,
+        hasEditableLayers: false,
+        hasSeparableObjects: false,
+        unsupportedFeatures: [],
+        warnings: [err instanceof Error ? err.message : 'Unable to pre-parse PSD header.'],
+      };
+    }
+  }
+
+  if (isTiff || ext === 'tif' || ext === 'tiff') {
+    try {
+      const { pages, meta } = decodeTIFFAllPages(bytes, 32);
+      return {
+        format: 'tiff',
+        fileName,
+        byteLength: bytes.byteLength,
+        width: meta.width,
+        height: meta.height,
+        dpi: meta.dpi,
+        colorMode: meta.colorMode,
+        bitDepth: meta.bitDepth,
+        iccProfileName: meta.iccProfileName || 'None embedded',
+        hasEmbeddedIcc: Boolean(meta.iccProfileBytes),
+        layerCount: pages.length,
+        groupCount: 0,
+        textLayerCount: 0,
+        adjustmentLayerCount: 0,
+        smartObjectCount: 0,
+        maskedLayerCount: 0,
+        styledLayerCount: 0,
+        pageCount: pages.length,
+        hasEditableLayers: pages.length > 1,
+        hasSeparableObjects: pages.length > 1,
+        unsupportedFeatures: [],
+        warnings: pages.length > 1 ? [`Multi-page TIFF (${pages.length} pages) will open as separate layers.`] : [],
+      };
+    } catch (err) {
+      return {
+        format: 'tiff',
+        fileName,
+        byteLength: bytes.byteLength,
+        width: 0,
+        height: 0,
+        dpi: 72,
+        colorMode: 'RGB',
+        bitDepth: 8,
+        iccProfileName: 'Unknown',
+        hasEmbeddedIcc: false,
+        layerCount: 0,
+        groupCount: 0,
+        textLayerCount: 0,
+        adjustmentLayerCount: 0,
+        smartObjectCount: 0,
+        maskedLayerCount: 0,
+        styledLayerCount: 0,
+        pageCount: 1,
+        hasEditableLayers: false,
+        hasSeparableObjects: false,
+        unsupportedFeatures: [],
+        warnings: [err instanceof Error ? err.message : 'Unable to pre-parse TIFF header.'],
+      };
+    }
+  }
+
+  if (isPdf || ext === 'pdf') {
+    const pdfInfo = inspectPdfBytes(bytes, fileName);
+    return {
+      format: 'pdf',
+      fileName,
+      byteLength: bytes.byteLength,
+      width: pdfInfo.widthPt,
+      height: pdfInfo.heightPt,
+      dpi: 72,
+      colorMode: 'RGB',
+      bitDepth: 8,
+      iccProfileName: pdfInfo.hasIccProfile ? 'Embedded ICC' : 'None detected',
+      hasEmbeddedIcc: pdfInfo.hasIccProfile,
+      layerCount: pdfInfo.hasEditablePhotoshopDLayers ? 1 : pdfInfo.pageCount,
+      groupCount: 0,
+      textLayerCount: pdfInfo.hasFonts ? pdfInfo.fontNames.length : 0,
+      adjustmentLayerCount: 0,
+      smartObjectCount: 0,
+      maskedLayerCount: 0,
+      styledLayerCount: 0,
+      pageCount: pdfInfo.pageCount,
+      hasEditableLayers: pdfInfo.hasEditablePhotoshopDLayers,
+      hasSeparableObjects: pdfInfo.hasVectorOps || pdfInfo.hasFonts,
+      unsupportedFeatures: [],
+      warnings: pdfInfo.warnings,
+    };
+  }
+
+  return {
+    format: isBigTiff ? 'bigtiff' : ext === 'psd_d' ? 'psd_d' : ext === 'psdl' ? 'psdl' : 'unknown',
+    fileName,
+    byteLength: bytes.byteLength,
+    width: 0,
+    height: 0,
+    dpi: 72,
+    colorMode: 'RGB',
+    bitDepth: 8,
+    iccProfileName: 'Unknown',
+    hasEmbeddedIcc: false,
+    layerCount: 0,
+    groupCount: 0,
+    textLayerCount: 0,
+    adjustmentLayerCount: 0,
+    smartObjectCount: 0,
+    maskedLayerCount: 0,
+    styledLayerCount: 0,
+    pageCount: 1,
+    hasEditableLayers: ext === 'psd_d' || ext === 'psdl',
+    hasSeparableObjects: ext === 'psd_d' || ext === 'psdl',
+    unsupportedFeatures: [],
+    warnings: [],
+  };
+}
+
+let agPsdHeadlessInitDone = false;
+function ensureAgPsdHeadlessImageData() {
+  if (agPsdHeadlessInitDone || typeof document !== 'undefined') return;
+  agPsdHeadlessInitDone = true;
+  const createImageData = (w: number, h: number) =>
+    ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) } as unknown as ImageData);
+  const createCanvas = (w: number, h: number) => {
+    const data = createImageData(w, h);
+    return {
+      width: w,
+      height: h,
+      getContext: () => ({
+        createImageData,
+        getImageData: () => data,
+        putImageData: (img: ImageData) => {
+          data.data.set(img.data.subarray(0, data.data.length));
+        },
+        drawImage: () => undefined,
+      }),
+    } as unknown as HTMLCanvasElement;
+  };
+  initializeCanvas(createCanvas, createImageData);
+}
+
+// Import PSD/PSB using ag-psd; restores lossless PHOTOSHOP D state when XMP metadata is present,
+// otherwise maps nested groups, masks, vector masks, adjustments, text, fx styles, smart objects,
+// ICC profiles, guides, alpha channels, and DPI without flattening or discarding unsupported metadata.
+export function importPsdBuffer(
+  arrayBuffer: ArrayBuffer,
+  fileName: string,
+  options: PsdImportOptions = {}
+): PsdImportReport {
+  ensureAgPsdHeadlessImageData();
+  const preserveUnsupported = options.preserveUnsupportedData !== false;
+  const shouldWarnFonts = options.warnOnMissingFonts !== false;
+  const shouldCompareComposite = options.autoCompareComposite !== false;
+  const iccPolicy = options.iccProfilePolicy ?? 'preserve';
+
+  const headerBytes = new Uint8Array(arrayBuffer, 0, Math.min(8, arrayBuffer.byteLength));
+  const isPsbHeader =
+    headerBytes.length >= 6 &&
+    headerBytes[0] === 0x38 && // '8'
+    headerBytes[1] === 0x42 && // 'B'
+    headerBytes[2] === 0x50 && // 'P'
+    headerBytes[3] === 0x53 && // 'S'
+    ((headerBytes[4] << 8) | headerBytes[5]) === 2;
+  const sourceFormat: 'psd' | 'psb' =
+    isPsbHeader || /\.psb$/i.test(fileName) ? 'psb' : 'psd';
+
+  const buildReport = (
+    doc: DocumentState,
+    warnings: string[],
+    unsupportedFeatures: UnsupportedFeatureEntry[],
+    missingFonts: string[],
+    installedFonts: string[],
+    iccName: string,
+    hasEmbeddedIcc: boolean,
+    usedLosslessXmp: boolean,
+    compositeMetrics?: CompositeComparisonMetrics
+  ): PsdCompatibilityReport => {
+    const counts = summarizeDocumentLayers(doc);
+    return {
+      sourceFormat,
+      fileName,
+      width: doc.width,
+      height: doc.height,
+      dpi: doc.dpi,
+      colorMode: doc.colorMode,
+      bitDepth: doc.bitDepth || 8,
+      iccProfileName: iccName,
+      hasEmbeddedIcc,
+      ...counts,
+      alphaChannelCount: doc.alphaChannelNames?.length ?? 0,
+      guideCount: doc.guides.length,
+      missingFonts,
+      installedFonts,
+      unsupportedFeatures,
+      warnings,
+      compositeMetrics,
+      usedLosslessXmp,
+    };
+  };
+
+  // Fast header+XMP read first: avoids decoding heavy raster data for native round-trip PSD/PSB files
   try {
     const metaPsd = readPsd(arrayBuffer, {
       skipLayerImageData: true,
@@ -689,50 +1302,247 @@ export function importPsdBuffer(arrayBuffer: ArrayBuffer, fileName: string): Psd
     });
     const embedded = extractPsdEmbeddedDocument(metaPsd.imageResources?.xmpMetadata, fileName);
     if (embedded) {
-      return { document: embedded, warnings: [] };
+      const fontFamilies = embedded.layers
+        .filter((l) => l.type === 'text' && l.text?.fontFamily)
+        .map((l) => l.text!.fontFamily);
+      const fontCheck = shouldWarnFonts
+        ? detectInstalledFonts(fontFamilies)
+        : { installed: fontFamilies, missing: [], checkedViaBrowser: false };
+      const warnings: string[] = [];
+      if (fontCheck.missing.length > 0) {
+        warnings.push(`Missing fonts preserved without silent replacement: ${fontCheck.missing.join(', ')}.`);
+      }
+      const compatibility = buildReport(
+        embedded,
+        warnings,
+        embedded.psdCompatibility?.unsupportedFeatures ?? [],
+        fontCheck.missing,
+        fontCheck.installed,
+        embedded.colorProfile,
+        Boolean(embedded.iccProfileBytesBase64),
+        true
+      );
+      return { document: embedded, warnings, compatibility };
     }
   } catch {
     // Fall through to full readPsd
   }
+
   const psd = readPsd(arrayBuffer, { useImageData: true });
   const embedded = extractPsdEmbeddedDocument(psd.imageResources?.xmpMetadata, fileName);
   if (embedded) {
-    return { document: embedded, warnings: [] };
+    const compatibility = buildReport(
+      embedded,
+      [],
+      embedded.psdCompatibility?.unsupportedFeatures ?? [],
+      embedded.psdCompatibility?.missingFonts ?? [],
+      [],
+      embedded.colorProfile,
+      Boolean(embedded.iccProfileBytesBase64),
+      true
+    );
+    return { document: embedded, warnings: [], compatibility };
   }
+
+  const warnings: string[] = [];
+  const unsupportedFeatures: UnsupportedFeatureEntry[] = [];
   const width = psd.width || 800;
   const height = psd.height || 600;
-  const layers: Layer[] = [];
+  const resInfo = psd.imageResources?.resolutionInfo;
+  const rawDpi = resInfo
+    ? resInfo.horizontalResolutionUnit === 'PPCM'
+      ? resInfo.horizontalResolution * 2.54
+      : resInfo.horizontalResolution
+    : 72;
+  const dpi = clampDpi(rawDpi || 72);
 
-  if (psd.colorMode && psd.colorMode !== 3) {
-    warnings.push(`PSD color mode (${psd.colorMode}) converted to RGB workspace.`);
+  const colorModeInfo = mapPsdColorMode(psd.colorMode);
+  if (!colorModeInfo.exact) {
+    warnings.push(`Source color mode (${colorModeInfo.label}) is not natively editable; mapped to ${colorModeInfo.mode}.`);
+    unsupportedFeatures.push({
+      layerName: 'Document',
+      feature: `Color Mode: ${colorModeInfo.label}`,
+      preservation: `Mapped to ${colorModeInfo.mode} workspace`,
+    });
+  } else if (colorModeInfo.mode === 'CMYK' || colorModeInfo.mode === 'Lab') {
+    warnings.push(`Document uses ${colorModeInfo.label} color mode; RGB display conversion is used for preview while preserving original color mode metadata.`);
   }
+
+  const bitDepth: 8 | 16 | 32 = psd.bitsPerChannel === 32 ? 32 : psd.bitsPerChannel === 16 ? 16 : 8;
+  if (bitDepth !== 8) {
+    warnings.push(`Source bit depth is ${bitDepth}-bit per channel; preserved in document metadata while editing buffers use 8-bit preview.`);
+  }
+
+  const iccBytes = psd.imageResources?.iccProfile;
+  const iccSummary = extractIccProfileSummary(iccBytes);
+  let colorProfile =
+    iccSummary.present
+      ? iccSummary.description
+      : colorModeInfo.mode === 'CMYK'
+      ? 'U.S. Web Coated (SWOP) v2'
+      : colorModeInfo.mode === 'Grayscale'
+      ? 'Gray Gamma 2.2'
+      : colorModeInfo.mode === 'Lab'
+      ? 'CIELAB D50'
+      : 'sRGB IEC61966-2.1';
+  let iccProfileBytesBase64: string | undefined;
+  if (iccBytes && iccBytes.length > 0 && iccPolicy === 'preserve') {
+    iccProfileBytesBase64 = bytesToBase64(iccBytes);
+  } else if (iccBytes && iccBytes.length > 0 && iccPolicy === 'convert-to-working' && options.workingColorProfile) {
+    warnings.push(`Embedded ICC profile "${iccSummary.description}" noted; workspace profile set to "${options.workingColorProfile}" per Color Settings.`);
+    colorProfile = options.workingColorProfile;
+  } else if (iccBytes && iccBytes.length > 0 && iccPolicy === 'ask') {
+    iccProfileBytesBase64 = bytesToBase64(iccBytes);
+    warnings.push(`Embedded ICC profile "${iccSummary.description}" preserved. Review in Image → Mode / Document Settings before converting.`);
+  }
+
+  const guides = (psd.imageResources?.gridAndGuidesInformation?.guides || []).map((g, idx) => ({
+    id: g.id || `guide_psd_${idx}`,
+    orientation: g.direction === 'vertical' ? ('vertical' as const) : ('horizontal' as const),
+    position: Math.round(g.location / 32), // PSD guides are stored in 1/32 px fixed units
+  }));
+  const alphaChannelNames = psd.imageResources?.alphaChannelNames
+    ? [...psd.imageResources.alphaChannelNames]
+    : undefined;
+
+  const layers: Layer[] = [];
+  const referencedFonts: string[] = [];
+
+  const toByteChannel = (src: ArrayLike<number>, idx: number): number => {
+    const v = src[idx] ?? 0;
+    if (src instanceof Float32Array) return Math.max(0, Math.min(255, Math.round(v * 255)));
+    if (src instanceof Uint16Array) return Math.max(0, Math.min(255, v >> 8));
+    return v;
+  };
+
+  const copyLayerImageData = (
+    src: { width: number; height: number; data: Uint8ClampedArray | Uint8Array | Uint16Array | Float32Array },
+    left = 0,
+    top = 0
+  ): PixelBuffer => {
+    const buf = createPixelBuffer(width, height);
+    const sw = src.width;
+    const sh = src.height;
+    for (let y = 0; y < sh; y++) {
+      const dy = top + y;
+      if (dy < 0 || dy >= height) continue;
+      for (let x = 0; x < sw; x++) {
+        const dx = left + x;
+        if (dx < 0 || dx >= width) continue;
+        const si = (y * sw + x) * 4;
+        const di = (dy * width + dx) * 4;
+        buf.data[di] = toByteChannel(src.data, si);
+        buf.data[di + 1] = toByteChannel(src.data, si + 1);
+        buf.data[di + 2] = toByteChannel(src.data, si + 2);
+        buf.data[di + 3] = toByteChannel(src.data, si + 3);
+      }
+    }
+    return buf;
+  };
+
+  const extractRasterMask = (node: PsdLayer): { mask?: PixelBuffer; enabled: boolean; meta?: Record<string, number> } => {
+    const md = node.mask;
+    if (!md?.imageData) return { enabled: true };
+    const defaultFill = md.defaultColor === 255 ? 255 : 0;
+    const maskBuf = createPixelBuffer(width, height);
+    for (let i = 0; i < maskBuf.data.length; i += 4) {
+      maskBuf.data[i] = defaultFill;
+      maskBuf.data[i + 1] = defaultFill;
+      maskBuf.data[i + 2] = defaultFill;
+      maskBuf.data[i + 3] = 255;
+    }
+    const left = md.left ?? 0;
+    const top = md.top ?? 0;
+    const sw = md.imageData.width;
+    const sh = md.imageData.height;
+    for (let y = 0; y < sh; y++) {
+      const dy = top + y;
+      if (dy < 0 || dy >= height) continue;
+      for (let x = 0; x < sw; x++) {
+        const dx = left + x;
+        if (dx < 0 || dx >= width) continue;
+        const si = (y * sw + x) * 4;
+        const di = (dy * width + dx) * 4;
+        const g = md.imageData.data[si];
+        maskBuf.data[di] = g;
+        maskBuf.data[di + 1] = g;
+        maskBuf.data[di + 2] = g;
+        maskBuf.data[di + 3] = 255;
+      }
+    }
+    const meta: Record<string, number> = {};
+    if (md.userMaskDensity !== undefined) meta.userMaskDensity = md.userMaskDensity;
+    if (md.userMaskFeather !== undefined) meta.userMaskFeather = md.userMaskFeather;
+    if (md.vectorMaskFeather !== undefined) meta.vectorMaskFeather = md.vectorMaskFeather;
+    return { mask: maskBuf, enabled: !md.disabled, meta: Object.keys(meta).length > 0 ? meta : undefined };
+  };
 
   const processNode = (node: PsdLayer, parentId: string | null = null) => {
     const id = `layer_${Math.random().toString(36).slice(2, 10)}`;
-    if (node.effects) {
-      warnings.push(`Layer "${node.name || 'Untitled'}": Photoshop layer effects metadata imported with compatible Drop Shadow/Glow only.`);
-    }
-    if (node.adjustment) {
-      warnings.push(`Layer "${node.name || 'Untitled'}": Photoshop native adjustment parameters could not be mapped 1:1 and were preserved as raster/placeholder.`);
-    }
-    if (node.placedLayer) {
-      warnings.push(`Layer "${node.name || 'Untitled'}": Smart Object filters are not natively executable; embedded raster imported.`);
+    const layerName = node.name || 'Layer';
+    const layerUnsupported: string[] = [];
+
+    const blendMapped = mapPsdBlendModeToNative(node.blendMode);
+    if (!blendMapped.exact && node.blendMode && node.blendMode !== 'pass through') {
+      const msg = `Blend mode "${node.blendMode}" mapped to "${blendMapped.blendMode}"`;
+      layerUnsupported.push(msg);
+      unsupportedFeatures.push({
+        layerName,
+        feature: `Blend Mode: ${node.blendMode}`,
+        preservation: `Original name preserved in metadata; rendered as ${blendMapped.blendMode}`,
+      });
     }
 
-    if (node.children && node.children.length > 0) {
+    const fxMapped = mapPsdEffectsToLayerStyles(node.effects);
+    for (const u of fxMapped.unsupported) {
+      layerUnsupported.push(u);
+      unsupportedFeatures.push({
+        layerName,
+        feature: u,
+        preservation: 'Visual approximation active; original metadata retained',
+      });
+    }
+
+    const maskInfo = extractRasterMask(node);
+    const vectorMaskInfo = mapPsdVectorMaskToAnchors(node.vectorMask, width, height);
+    const opacityPct = Math.round(((node.opacity ?? 1) as number) * 100);
+    const fillOpacityVal =
+      (node as PsdLayer & { fillOpacity?: number }).fillOpacity !== undefined
+        ? Math.round(((node as PsdLayer & { fillOpacity?: number }).fillOpacity as number) * 100)
+        : 100;
+
+    const baseSourceMeta: Layer['psdSourceMeta'] = preserveUnsupported
+      ? {
+          ...(node.blendMode && !blendMapped.exact ? { originalBlendMode: node.blendMode } : {}),
+          ...(layerUnsupported.length > 0 ? { unsupportedFeatures: layerUnsupported } : {}),
+          ...(node.layerColor && node.layerColor !== 'none' ? { layerColor: node.layerColor } : {}),
+          ...(maskInfo.meta ?? {}),
+        }
+      : undefined;
+
+    if (Array.isArray(node.children)) {
       const groupLayer: Layer = {
         id,
         name: node.name || 'Group',
         type: 'group',
         visible: !node.hidden,
-        locked: false,
-        opacity: Math.round(((node.opacity ?? 1) as number) * 100),
-        fillOpacity: 100,
-        blendMode: 'normal',
+        locked: Boolean(node.protected?.all),
+        lockedPixels: Boolean(node.protected?.transparency),
+        lockedPosition: Boolean(node.protected?.position),
+        opacity: opacityPct,
+        fillOpacity: fillOpacityVal,
+        blendMode: blendMapped.blendMode,
         parentId,
         clippingMask: Boolean(node.clipping),
         transform: defaultTransform(),
-        styles: {},
+        mask: maskInfo.mask,
+        maskEnabled: maskInfo.enabled,
+        vectorMask: vectorMaskInfo?.points,
+        vectorMaskClosed: vectorMaskInfo?.closed,
+        vectorMaskInverted: vectorMaskInfo?.inverted,
+        vectorMaskEnabled: vectorMaskInfo?.enabled,
+        styles: fxMapped.styles,
+        psdSourceMeta: baseSourceMeta && Object.keys(baseSourceMeta).length > 0 ? baseSourceMeta : undefined,
       };
       layers.push(groupLayer);
       for (const child of node.children) {
@@ -741,73 +1551,273 @@ export function importPsdBuffer(arrayBuffer: ArrayBuffer, fileName: string): Psd
       return;
     }
 
-    const buf = createPixelBuffer(width, height);
-    if (node.imageData) {
-      const left = node.left ?? 0;
-      const top = node.top ?? 0;
-      const sw = node.imageData.width;
-      const sh = node.imageData.height;
-      for (let y = 0; y < sh; y++) {
-        const dy = top + y;
-        if (dy < 0 || dy >= height) continue;
-        for (let x = 0; x < sw; x++) {
-          const dx = left + x;
-          if (dx < 0 || dx >= width) continue;
-          const si = (y * sw + x) * 4;
-          const di = (dy * width + dx) * 4;
-          buf.data[di] = node.imageData.data[si];
-          buf.data[di + 1] = node.imageData.data[si + 1];
-          buf.data[di + 2] = node.imageData.data[si + 2];
-          buf.data[di + 3] = node.imageData.data[si + 3];
-        }
+    // Adjustment layer (native bidirectional mapping)
+    if (node.adjustment) {
+      const adjParams = mapPsdAdjustmentToParams(node.adjustment);
+      if (adjParams) {
+        layers.push({
+          id,
+          name: node.name || `Adjustment (${node.adjustment.type})`,
+          type: 'adjustment',
+          visible: !node.hidden,
+          locked: Boolean(node.protected?.all),
+          opacity: opacityPct,
+          fillOpacity: fillOpacityVal,
+          blendMode: blendMapped.blendMode,
+          parentId,
+          clippingMask: Boolean(node.clipping),
+          transform: defaultTransform(),
+          adjustment: adjParams,
+          mask: maskInfo.mask,
+          maskEnabled: maskInfo.enabled,
+          vectorMask: vectorMaskInfo?.points,
+          vectorMaskClosed: vectorMaskInfo?.closed,
+          vectorMaskInverted: vectorMaskInfo?.inverted,
+          vectorMaskEnabled: vectorMaskInfo?.enabled,
+          styles: fxMapped.styles,
+          psdSourceMeta: preserveUnsupported
+            ? {
+                ...baseSourceMeta,
+                hasOriginalAdjustment: true,
+                originalAdjustmentType: node.adjustment.type,
+              }
+            : undefined,
+        });
+        return;
       }
+      unsupportedFeatures.push({
+        layerName,
+        feature: `Adjustment: ${node.adjustment.type}`,
+        preservation: 'Preserved as raster layer with original type metadata',
+      });
+      warnings.push(`Layer "${layerName}": Adjustment "${node.adjustment.type}" could not be mapped 1:1; preserved safely.`);
     }
 
-    if (node.text) {
+    const buf = node.imageData
+      ? copyLayerImageData(node.imageData, node.left ?? 0, node.top ?? 0)
+      : createPixelBuffer(width, height);
+
+    // Smart Object preservation
+    if (node.placedLayer) {
+      const filterNames = (node.placedLayer.filter?.list || []).map((f) => f.name || f.type).filter(Boolean);
+      if (filterNames.length > 0) {
+        unsupportedFeatures.push({
+          layerName,
+          feature: `Smart Filters: ${filterNames.join(', ')}`,
+          preservation: 'Embedded raster preserved as Smart Object; filter names recorded',
+        });
+        warnings.push(`Layer "${layerName}": Smart Object filters (${filterNames.join(', ')}) are preserved visually in embedded raster.`);
+      }
       layers.push({
         id,
-        name: node.name || node.text.text?.slice(0, 20) || 'Text Layer',
-        type: 'text',
+        name: node.name || 'Smart Object',
+        type: 'smart',
         visible: !node.hidden,
-        locked: false,
-        opacity: Math.round(((node.opacity ?? 1) as number) * 100),
-        fillOpacity: 100,
-        blendMode: 'normal',
-        parentId,
-        clippingMask: Boolean(node.clipping),
-        transform: { ...defaultTransform(), x: node.left ?? 20, y: node.top ?? 20 },
-        text: {
-          text: node.text.text || 'Text',
-          fontFamily: 'Plus Jakarta Sans',
-          fontSize: node.text.style?.fontSize ?? 36,
-          fontWeight: 600,
-          italic: false,
-          underline: false,
-          letterSpacing: 0,
-          lineHeight: 1.25,
-          align: 'left',
-          orientation: 'horizontal',
-          color: '#FFFFFF',
-        },
-        styles: {},
-      });
-    } else {
-      layers.push({
-        id,
-        name: node.name || 'Layer',
-        type: 'pixel',
-        visible: !node.hidden,
-        locked: false,
-        opacity: Math.round(((node.opacity ?? 1) as number) * 100),
-        fillOpacity: 100,
-        blendMode: (node.blendMode as Layer['blendMode']) || 'normal',
+        locked: Boolean(node.protected?.all),
+        lockedPixels: Boolean(node.protected?.transparency),
+        lockedPosition: Boolean(node.protected?.position),
+        opacity: opacityPct,
+        fillOpacity: fillOpacityVal,
+        blendMode: blendMapped.blendMode,
         parentId,
         clippingMask: Boolean(node.clipping),
         transform: defaultTransform(),
         pixels: buf,
-        styles: {},
+        smartSource: {
+          originalName: node.name || 'Smart Object',
+          pixels: { width: buf.width, height: buf.height, data: new Uint8ClampedArray(buf.data) },
+          linked: Boolean(node.placedLayer.external),
+        },
+        mask: maskInfo.mask,
+        maskEnabled: maskInfo.enabled,
+        vectorMask: vectorMaskInfo?.points,
+        vectorMaskClosed: vectorMaskInfo?.closed,
+        vectorMaskInverted: vectorMaskInfo?.inverted,
+        vectorMaskEnabled: vectorMaskInfo?.enabled,
+        styles: fxMapped.styles,
+        psdSourceMeta: preserveUnsupported
+          ? {
+              ...baseSourceMeta,
+              smartObjectId: node.placedLayer.id,
+              smartObjectExternal: Boolean(node.placedLayer.external),
+              ...(filterNames.length > 0 ? { smartObjectFilters: filterNames } : {}),
+            }
+          : undefined,
       });
+      return;
     }
+
+    // Editable Text Layer preservation (never silently replace missing fontFamily!)
+    if (node.text) {
+      const mappedStyle = mapTextStyleFromPsd(node.text.style, node.text.style?.fontSize ?? 36);
+      const originalFont = mappedStyle.fontFamily || node.text.style?.font?.name || 'Plus Jakarta Sans';
+      if (node.text.style?.font?.name) {
+        referencedFonts.push(node.text.style.font.name);
+      }
+      if (node.text.substitutesUsed) {
+        warnings.push(`Layer "${layerName}": Adobe Photoshop recorded substitute font usage; original font name "${originalFont}" preserved.`);
+      }
+      const just = node.text.paragraphStyle?.justification;
+      const align: 'left' | 'center' | 'right' =
+        just === 'center' || just === 'justify-center'
+          ? 'center'
+          : just === 'right' || just === 'justify-right'
+          ? 'right'
+          : 'left';
+      const txArr = node.text.transform;
+      const txX = txArr?.[4] ?? node.left ?? 20;
+      const txY = txArr?.[5] ?? node.top ?? 20;
+      const txScaleX = txArr ? Math.hypot(txArr[0] ?? 1, txArr[1] ?? 0) : 1;
+      const txScaleY = txArr ? Math.hypot(txArr[2] ?? 0, txArr[3] ?? 1) : 1;
+      const txRot = txArr ? (Math.atan2(txArr[1] ?? 0, txArr[0] ?? 1) * 180) / Math.PI : 0;
+      const pStyle = node.text.paragraphStyle;
+      const cleanText = (node.text.text || '').replace(/\r/g, '\n') || 'Text';
+      const detectedScripts = detectUnicodeScripts(cleanText);
+      const hasComplexScript = detectedScripts.some((s) => s === 'Bengali' || s === 'Hindi/Devanagari' || s === 'Arabic');
+      if (hasComplexScript && !node.text.style?.font?.name) {
+        warnings.push(`Layer "${layerName}": Contains ${detectedScripts.join('/')} Unicode text with no explicit font name.`);
+      }
+      layers.push({
+        id,
+        name: node.name || cleanText.slice(0, 24) || 'Text Layer',
+        type: 'text',
+        visible: !node.hidden,
+        locked: Boolean(node.protected?.all),
+        lockedPixels: Boolean(node.protected?.transparency),
+        lockedPosition: Boolean(node.protected?.position),
+        opacity: opacityPct,
+        fillOpacity: fillOpacityVal,
+        blendMode: blendMapped.blendMode,
+        parentId,
+        clippingMask: Boolean(node.clipping),
+        transform: {
+          ...defaultTransform(),
+          x: txX,
+          y: txY,
+          scaleX: Number.isFinite(txScaleX) && txScaleX > 0.001 ? Number(txScaleX.toFixed(4)) : 1,
+          scaleY: Number.isFinite(txScaleY) && txScaleY > 0.001 ? Number(txScaleY.toFixed(4)) : 1,
+          rotation: Number.isFinite(txRot) ? Number(txRot.toFixed(2)) : 0,
+        },
+        text: {
+          text: cleanText,
+          fontFamily: originalFont,
+          fontSize: mappedStyle.fontSize ?? 36,
+          fontWeight: mappedStyle.fontWeight ?? 400,
+          italic: Boolean(mappedStyle.italic),
+          underline: Boolean(mappedStyle.underline),
+          ...(mappedStyle.strikethrough ? { strikethrough: true } : {}),
+          ...(mappedStyle.allCaps ? { allCaps: true } : {}),
+          ...(mappedStyle.smallCaps ? { smallCaps: true } : {}),
+          ...(mappedStyle.baselineShift !== undefined ? { baselineShift: mappedStyle.baselineShift } : {}),
+          ...(mappedStyle.scaleX !== undefined ? { scaleX: mappedStyle.scaleX } : {}),
+          ...(mappedStyle.scaleY !== undefined ? { scaleY: mappedStyle.scaleY } : {}),
+          letterSpacing: mappedStyle.letterSpacing ?? 0,
+          lineHeight: mappedStyle.lineHeight ?? 1.25,
+          align,
+          ...(pStyle?.spaceBefore !== undefined ? { paragraphSpacingBefore: pStyle.spaceBefore } : {}),
+          ...(pStyle?.spaceAfter !== undefined ? { paragraphSpacingAfter: pStyle.spaceAfter } : {}),
+          ...(pStyle?.firstLineIndent !== undefined ? { firstLineIndent: pStyle.firstLineIndent } : {}),
+          ...(pStyle?.startIndent !== undefined ? { indentLeft: pStyle.startIndent } : {}),
+          ...(pStyle?.endIndent !== undefined ? { indentRight: pStyle.endIndent } : {}),
+          orientation: node.text.orientation === 'vertical' ? 'vertical' : 'horizontal',
+          color: mappedStyle.color ?? '#FFFFFF',
+        },
+        mask: maskInfo.mask,
+        maskEnabled: maskInfo.enabled,
+        vectorMask: vectorMaskInfo?.points,
+        vectorMaskClosed: vectorMaskInfo?.closed,
+        vectorMaskInverted: vectorMaskInfo?.inverted,
+        vectorMaskEnabled: vectorMaskInfo?.enabled,
+        styles: fxMapped.styles,
+        psdSourceMeta: preserveUnsupported
+          ? {
+              ...baseSourceMeta,
+              ...(node.text.style?.font?.name ? { originalFontName: node.text.style.font.name } : {}),
+            }
+          : undefined,
+      });
+      return;
+    }
+
+    // Editable Fill Layer preservation (when PSD contains vectorFill without a vector mask)
+    if (node.vectorFill && !node.vectorMask) {
+      if (node.vectorFill.type === 'color') {
+        layers.push({
+          id,
+          name: layerName,
+          type: 'fill',
+          visible: !node.hidden,
+          locked: Boolean(node.protected?.all),
+          opacity: opacityPct,
+          fillOpacity: fillOpacityVal,
+          blendMode: blendMapped.blendMode,
+          parentId,
+          clippingMask: Boolean(node.clipping),
+          transform: defaultTransform(),
+          fill: {
+            kind: 'solid',
+            color: psdColorToHex(node.vectorFill.color, '#ffffff'),
+          },
+          mask: maskInfo.mask,
+          maskEnabled: maskInfo.enabled,
+          styles: fxMapped.styles,
+          psdSourceMeta: baseSourceMeta && Object.keys(baseSourceMeta).length > 0 ? baseSourceMeta : undefined,
+        });
+        return;
+      }
+      if (node.vectorFill.type === 'solid' && node.vectorFill.colorStops && node.vectorFill.colorStops.length >= 2) {
+        layers.push({
+          id,
+          name: layerName,
+          type: 'fill',
+          visible: !node.hidden,
+          locked: Boolean(node.protected?.all),
+          opacity: opacityPct,
+          fillOpacity: fillOpacityVal,
+          blendMode: blendMapped.blendMode,
+          parentId,
+          clippingMask: Boolean(node.clipping),
+          transform: defaultTransform(),
+          fill: {
+            kind: 'gradient',
+            color: psdColorToHex(node.vectorFill.colorStops[0].color, '#000000'),
+            color2: psdColorToHex(node.vectorFill.colorStops[node.vectorFill.colorStops.length - 1].color, '#ffffff'),
+            angle: Math.round(node.vectorFill.angle ?? 90),
+          },
+          mask: maskInfo.mask,
+          maskEnabled: maskInfo.enabled,
+          styles: fxMapped.styles,
+          psdSourceMeta: baseSourceMeta && Object.keys(baseSourceMeta).length > 0 ? baseSourceMeta : undefined,
+        });
+        return;
+      }
+    }
+
+    // Standard editable pixel layer
+    layers.push({
+      id,
+      name: layerName,
+      type: 'pixel',
+      visible: !node.hidden,
+      locked: Boolean(node.protected?.all),
+      lockedPixels: Boolean(node.protected?.transparency),
+      lockedPosition: Boolean(node.protected?.position),
+      opacity: opacityPct,
+      fillOpacity: fillOpacityVal,
+      blendMode: blendMapped.blendMode,
+      parentId,
+      clippingMask: Boolean(node.clipping),
+      transform: defaultTransform(),
+      pixels: buf,
+      mask: maskInfo.mask,
+      maskEnabled: maskInfo.enabled,
+      vectorMask: vectorMaskInfo?.points,
+      vectorMaskClosed: vectorMaskInfo?.closed,
+      vectorMaskInverted: vectorMaskInfo?.inverted,
+      vectorMaskEnabled: vectorMaskInfo?.enabled,
+      styles: fxMapped.styles,
+      psdSourceMeta: baseSourceMeta && Object.keys(baseSourceMeta).length > 0 ? baseSourceMeta : undefined,
+    });
   };
 
   if (psd.children && psd.children.length > 0) {
@@ -850,16 +1860,38 @@ export function importPsdBuffer(arrayBuffer: ArrayBuffer, fileName: string): Psd
     });
   }
 
+  // Font availability check (never silently substitutes missing fonts!)
+  const fontCheck = shouldWarnFonts
+    ? detectInstalledFonts(referencedFonts)
+    : { installed: referencedFonts, missing: [], checkedViaBrowser: false };
+  if (fontCheck.missing.length > 0) {
+    const missingSet = new Set(fontCheck.missing.map((f) => f.toLowerCase()));
+    warnings.push(`Missing font(s) preserved without silent replacement: ${fontCheck.missing.join(', ')}.`);
+    for (const l of layers) {
+      if (l.type === 'text' && l.text && missingSet.has(l.text.fontFamily.toLowerCase())) {
+        l.psdSourceMeta = { ...l.psdSourceMeta, originalFontMissing: true };
+        unsupportedFeatures.push({
+          layerName: l.name,
+          feature: `Missing Font: ${l.text.fontFamily}`,
+          preservation: 'Original font name retained; install font or select substitute manually',
+        });
+      }
+    }
+  }
+
   const now = Date.now();
   const doc: DocumentState = {
-    id: `doc_${now}`,
-    name: fileName.replace(/\.psd$/i, ''),
+    id: `doc_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    name: fileName.replace(/\.(psd|psb)$/i, ''),
     width,
     height,
-    dpi: 72,
-    colorMode: 'RGB',
-    colorProfile: 'sRGB IEC61966-2.1',
-    softProofing: false,
+    dpi,
+    colorMode: colorModeInfo.mode,
+    bitDepth,
+    colorProfile,
+    softProofing: colorModeInfo.mode === 'CMYK',
+    iccProfileBytesBase64,
+    alphaChannelNames,
     layers,
     activeLayerId: layers[layers.length - 1]?.id ?? null,
     selection: null,
@@ -867,7 +1899,7 @@ export function importPsdBuffer(arrayBuffer: ArrayBuffer, fileName: string): Psd
     savedSelections: [],
     paths: [],
     activePathId: null,
-    guides: [],
+    guides,
     slices: [],
     history: [],
     historyIndex: 0,
@@ -878,9 +1910,55 @@ export function importPsdBuffer(arrayBuffer: ArrayBuffer, fileName: string): Psd
     rotation: 0,
     createdAt: now,
     updatedAt: now,
+    psdCompatibility: {
+      sourceFormat,
+      importedAt: now,
+      missingFonts: fontCheck.missing,
+      originalColorModeCode: psd.colorMode,
+      warnings,
+      unsupportedFeatures,
+    },
   };
 
-  return { document: doc, warnings };
+  // Optional pixel-perfect composite comparison when original PSD composite & browser canvas exist
+  let compositeMetrics: CompositeComparisonMetrics | undefined;
+  if (shouldCompareComposite && psd.imageData && typeof document !== 'undefined' && width * height <= 16_000_000) {
+    try {
+      const renderCanvas = document.createElement('canvas');
+      renderDocumentToCanvas(doc, renderCanvas, { skipColorMode: true });
+      const ctx = renderCanvas.getContext('2d');
+      if (ctx) {
+        const rendered = ctx.getImageData(0, 0, renderCanvas.width, renderCanvas.height);
+        compositeMetrics = comparePixelBuffers(
+          { width: psd.imageData.width, height: psd.imageData.height, data: new Uint8ClampedArray(psd.imageData.data) },
+          { width: rendered.width, height: rendered.height, data: rendered.data }
+        );
+        if (compositeMetrics.rmse > 4) {
+          warnings.push(
+            `Composite preview differs from Photoshop composite (RMSE ${compositeMetrics.rmse}, ${compositeMetrics.withinTolerancePct}% pixels within tolerance).`
+          );
+        }
+      }
+      renderCanvas.width = 0;
+      renderCanvas.height = 0;
+    } catch {
+      // Ignore comparison errors in non-DOM or restricted environments
+    }
+  }
+
+  const compatibility = buildReport(
+    doc,
+    warnings,
+    unsupportedFeatures,
+    fontCheck.missing,
+    fontCheck.installed,
+    colorProfile,
+    iccSummary.present,
+    false,
+    compositeMetrics
+  );
+
+  return { document: doc, warnings, compatibility };
 }
 
 export type ExportFormat =
@@ -905,6 +1983,10 @@ export interface ExportOptions {
   separatePdfPages?: boolean;
   maxTileDim?: 1024 | 2048 | 4096;
   preferStreaming?: boolean;
+  embedXmpInPsd?: boolean;
+  exportPsdNativeLayers?: boolean;
+  psdCompression?: 'rle' | 'zip';
+  generateThumbnail?: boolean;
 }
 
 /**
@@ -939,9 +2021,14 @@ export function getExportCompatibilityWarnings(
       );
     }
   } else if (format === 'psd' || format === 'psb') {
-    if (hasAdjustments || hasMasks) {
+    if (doc.colorMode !== 'RGB') {
       warnings.push(
-        `Standard ${format.toUpperCase()} export rasterizes live adjustments/masks into compatible layer pixels; full PHOTOSHOP D state is also embedded in XMP metadata.`
+        `Document color mode is ${doc.colorMode}; exported ${format.toUpperCase()} preserves color mode header while preview pixels are rendered in RGB.`
+      );
+    }
+    if (doc.psdCompatibility?.missingFonts && doc.psdCompatibility.missingFonts.length > 0) {
+      warnings.push(
+        `Missing font references preserved in ${format.toUpperCase()}: ${doc.psdCompatibility.missingFonts.join(', ')}.`
       );
     }
     if (format === 'psd' && (doc.width > 30_000 || doc.height > 30_000 || doc.width * doc.height * 4 > 1.8e9)) {
@@ -1009,6 +2096,28 @@ function renderDocRegionToUint8Clamped(
 ): Uint8ClampedArray {
   const safeW = Math.max(1, Math.round(rw));
   const safeH = Math.max(1, Math.round(rh));
+  if (typeof document === 'undefined') {
+    const full = compositeLayersHeadless(doc.width, doc.height, doc.layers);
+    if (rx === 0 && ry === 0 && safeW === full.width && safeH === full.height) {
+      return new Uint8ClampedArray(full.data);
+    }
+    const region = new Uint8ClampedArray(safeW * safeH * 4);
+    for (let y = 0; y < safeH; y++) {
+      const sy = ry + y;
+      if (sy < 0 || sy >= full.height) continue;
+      for (let x = 0; x < safeW; x++) {
+        const sx = rx + x;
+        if (sx < 0 || sx >= full.width) continue;
+        const si = (sy * full.width + sx) * 4;
+        const di = (y * safeW + x) * 4;
+        region[di] = full.data[si];
+        region[di + 1] = full.data[si + 1];
+        region[di + 2] = full.data[si + 2];
+        region[di + 3] = full.data[si + 3];
+      }
+    }
+    return region;
+  }
   const out = new Uint8ClampedArray(safeW * safeH * 4);
   const scratch = document.createElement('canvas');
   const tileSpan = 2048;
@@ -1046,8 +2155,14 @@ function renderDocRegionToUint8Clamped(
 }
 
 // Export DocumentState to PSD or PSB (Large Document Format) binary via ag-psd
-// Uses strip-rendered ImageData when exceeding single browser canvas limits (e.g. 115.2 MP or >16,384 px)
-export function exportDocumentToPsd(doc: DocumentState, includeLayers = true, asPsb = false): Uint8Array {
+// Writes genuine nested Photoshop groups, editable text, native adjustment layers, raster/vector masks,
+// layer styles (fx), ICC profile, guides, alpha channel names, DPI, and optional lossless XMP state.
+export function exportDocumentToPsd(
+  doc: DocumentState,
+  includeLayers = true,
+  asPsb = false,
+  options: PsdExportOptions = {}
+): Uint8Array {
   const limits = detectBrowserCanvasLimits();
   const pixels = doc.width * doc.height;
   const rawRgbaBytes = pixels * 4;
@@ -1067,10 +2182,213 @@ export function exportDocumentToPsd(doc: DocumentState, includeLayers = true, as
     );
   }
 
+  const embedXmp = options.embedXmp !== false;
+  const nativeLayers = options.exportNativeLayers !== false;
+  const useZipCompression = options.compression === 'zip';
   const exceedsCanvasLimits =
     doc.width > limits.maxDim || doc.height > limits.maxDim || pixels > limits.maxPixels;
   const safeDpi = clampDpi(doc.dpi || 72);
-  const embeddedXmp = includeLayers ? wrapPsdXmpPayload(serializeDocumentInternal(doc, false)) : undefined;
+  const embeddedXmp =
+    includeLayers && embedXmp ? wrapPsdXmpPayload(serializeDocumentInternal(doc, false)) : undefined;
+
+  const iccProfile = doc.iccProfileBytesBase64 ? base64ToBytes(doc.iccProfileBytesBase64) : undefined;
+  const psdGuides =
+    doc.guides && doc.guides.length > 0
+      ? {
+          guides: doc.guides.map((g) => ({
+            location: Math.round(g.position * 32),
+            direction: g.orientation,
+          })),
+        }
+      : undefined;
+
+  const buildImageResources = () => ({
+    resolutionInfo: {
+      horizontalResolution: safeDpi,
+      horizontalResolutionUnit: 'PPI' as const,
+      widthUnit: 'Inches' as const,
+      verticalResolution: safeDpi,
+      verticalResolutionUnit: 'PPI' as const,
+      heightUnit: 'Inches' as const,
+    },
+    ...(iccProfile ? { iccProfile } : {}),
+    ...(psdGuides ? { gridAndGuidesInformation: psdGuides } : {}),
+    ...(doc.alphaChannelNames && doc.alphaChannelNames.length > 0
+      ? { alphaChannelNames: doc.alphaChannelNames }
+      : {}),
+    ...(embeddedXmp ? { xmpMetadata: embeddedXmp } : {}),
+  });
+
+  const buildMaskData = (l: Layer) => {
+    if (!l.mask) return undefined;
+    return {
+      top: 0,
+      left: 0,
+      bottom: l.mask.height,
+      right: l.mask.width,
+      disabled: l.maskEnabled === false,
+      defaultColor: 255,
+      imageData: {
+        width: l.mask.width,
+        height: l.mask.height,
+        data: new Uint8ClampedArray(l.mask.data),
+      } as unknown as ImageData,
+    };
+  };
+
+  const buildTextPayload = (l: Layer): PsdLayer['text'] | undefined => {
+    if (!nativeLayers || l.type !== 'text' || !l.text) return undefined;
+    const t = l.text;
+    // IMPORTANT: TextData.scaleX/scaleY are percentages (default 100), while LayerTransform.scaleX/scaleY are unit multipliers!
+    const layerSx = l.transform.scaleX ?? 1;
+    const layerSy = l.transform.scaleY ?? 1;
+    const rotRad = ((l.transform.rotation ?? 0) * Math.PI) / 180;
+    const cosR = Math.cos(rotRad);
+    const sinR = Math.sin(rotRad);
+    const a = Number((layerSx * cosR).toFixed(6));
+    const b = Number((layerSx * sinR).toFixed(6));
+    const c = Number((-layerSy * sinR).toFixed(6));
+    const d = Number((layerSy * cosR).toFixed(6));
+    const fontCaps = t.allCaps ? 2 : t.smallCaps ? 1 : undefined;
+    const hScale = t.scaleX !== undefined && Number.isFinite(t.scaleX) && t.scaleX > 0 ? t.scaleX / 100 : undefined;
+    const vScale = t.scaleY !== undefined && Number.isFinite(t.scaleY) && t.scaleY > 0 ? t.scaleY / 100 : undefined;
+    return {
+      text: t.text.replace(/\n/g, '\r'),
+      orientation: t.orientation === 'vertical' ? 'vertical' : 'horizontal',
+      transform: [a, b, c, d, l.transform.x, l.transform.y],
+      style: {
+        font: { name: t.fontFamily || 'Plus Jakarta Sans' },
+        fontSize: t.fontSize,
+        fauxBold: t.fontWeight >= 600,
+        fauxItalic: Boolean(t.italic),
+        underline: Boolean(t.underline),
+        ...(t.strikethrough ? { strikethrough: true } : {}),
+        ...(fontCaps !== undefined ? { fontCaps } : {}),
+        ...(t.baselineShift ? { baselineShift: t.baselineShift } : {}),
+        ...(hScale !== undefined && hScale !== 1 ? { horizontalScale: hScale } : {}),
+        ...(vScale !== undefined && vScale !== 1 ? { verticalScale: vScale } : {}),
+        leading: Math.round(t.fontSize * (t.lineHeight || 1.25)),
+        tracking: t.fontSize > 0 ? Math.round(((t.letterSpacing || 0) / t.fontSize) * 1000) : 0,
+        fillColor: hexToPsdColor(t.color),
+      },
+      paragraphStyle: {
+        justification:
+          t.paragraphJustify === 'all'
+            ? 'justify-all'
+            : t.paragraphJustify === 'last-center'
+            ? 'justify-center'
+            : t.paragraphJustify === 'last-right'
+            ? 'justify-right'
+            : t.paragraphJustify === 'last-left'
+            ? 'justify-left'
+            : t.align === 'center'
+            ? 'center'
+            : t.align === 'right'
+            ? 'right'
+            : 'left',
+        ...(t.paragraphSpacingBefore !== undefined ? { spaceBefore: t.paragraphSpacingBefore } : {}),
+        ...(t.paragraphSpacingAfter !== undefined ? { spaceAfter: t.paragraphSpacingAfter } : {}),
+        ...(t.firstLineIndent !== undefined ? { firstLineIndent: t.firstLineIndent } : {}),
+        ...(t.indentLeft !== undefined ? { startIndent: t.indentLeft } : {}),
+        ...(t.indentRight !== undefined ? { endIndent: t.indentRight } : {}),
+      },
+    };
+  };
+
+  const buildCommonLayerMeta = (l: Layer): Partial<PsdLayer> => {
+    const effects = nativeLayers ? mapLayerStylesToPsdEffects(l.styles) : undefined;
+    const vectorMask = nativeLayers
+      ? l.type === 'shape'
+        ? buildPsdVectorMaskForShape(l, doc.width, doc.height)
+        : l.vectorMask && l.vectorMask.length >= 2
+        ? mapAnchorsToPsdVectorMask(
+            l.vectorMask,
+            doc.width,
+            doc.height,
+            l.vectorMaskClosed !== false,
+            Boolean(l.vectorMaskInverted),
+            l.vectorMaskEnabled !== false
+          )
+        : undefined
+      : undefined;
+    const vectorFill = nativeLayers ? buildPsdVectorFillForLayer(l) : undefined;
+    const mask = buildMaskData(l);
+    return {
+      name: l.name,
+      hidden: !l.visible,
+      opacity: Math.max(0, Math.min(1, l.opacity / 100)),
+      fillOpacity: Math.max(0, Math.min(1, (l.fillOpacity ?? 100) / 100)),
+      blendMode: mapNativeBlendModeToPsd(l.blendMode),
+      clipping: Boolean(l.clippingMask),
+      ...(l.locked || l.lockedPixels || l.lockedPosition
+        ? {
+            protected: {
+              all: Boolean(l.locked),
+              transparency: Boolean(l.lockedPixels),
+              position: Boolean(l.lockedPosition),
+            },
+          }
+        : {}),
+      ...(mask ? { mask } : {}),
+      ...(vectorMask ? { vectorMask } : {}),
+      ...(vectorFill ? { vectorFill } : {}),
+      ...(effects ? { effects } : {}),
+    };
+  };
+
+  const buildLayerTree = (renderLeaf: (l: Layer) => Partial<PsdLayer>): PsdLayer[] => {
+    const childrenByParent = new Map<string | null, Layer[]>();
+    for (const l of doc.layers) {
+      const parentKey = l.parentId && doc.layers.some((p) => p.id === l.parentId && p.type === 'group')
+        ? l.parentId
+        : null;
+      const arr = childrenByParent.get(parentKey) || [];
+      arr.push(l);
+      childrenByParent.set(parentKey, arr);
+    }
+
+    const convert = (parentKey: string | null): PsdLayer[] => {
+      const list = childrenByParent.get(parentKey) || [];
+      const out: PsdLayer[] = [];
+      for (const l of list) {
+        if (l.type === 'group') {
+          out.push({
+            ...buildCommonLayerMeta(l),
+            opened: true,
+            children: convert(l.id),
+          });
+        } else if (l.type === 'adjustment') {
+          const psdAdj = nativeLayers ? mapAdjustmentParamsToPsd(l.adjustment) : undefined;
+          if (psdAdj) {
+            out.push({
+              ...buildCommonLayerMeta(l),
+              adjustment: psdAdj,
+            });
+          } else {
+            out.push({
+              ...buildCommonLayerMeta(l),
+              ...renderLeaf(l),
+            });
+          }
+        } else {
+          const textPayload = buildTextPayload(l);
+          out.push({
+            ...buildCommonLayerMeta(l),
+            ...(textPayload ? { text: textPayload } : {}),
+            ...renderLeaf(l),
+          });
+        }
+      }
+      return out;
+    };
+
+    return convert(null);
+  };
+
+  // ag-psd supports writing Grayscale/RGB/CMYK (not Lab); rendered preview buffers are 8-bit RGBA.
+  // Original Lab colorMode, bitDepth, and ICC profile bytes remain preserved losslessly inside XMP.
+  const writeColorMode = doc.colorMode === 'Lab' ? mapNativeColorModeToPsd('RGB') : mapNativeColorModeToPsd(doc.colorMode);
+  const writeBitsPerChannel = 8;
 
   if (!exceedsCanvasLimits && typeof document !== 'undefined') {
     const tempCanvases: HTMLCanvasElement[] = [];
@@ -1080,19 +2398,11 @@ export function exportDocumentToPsd(doc: DocumentState, includeLayers = true, as
       renderDocumentToCanvas(doc, compositeCanvas);
 
       const children: PsdLayer[] = includeLayers
-        ? doc.layers
-            .filter((l) => l.type !== 'group' && l.type !== 'adjustment')
-            .map((l) => {
-              const canvas = renderSingleLayerCanvas(doc, l);
-              tempCanvases.push(canvas);
-              return {
-                name: l.name,
-                hidden: !l.visible,
-                opacity: Math.max(0, Math.min(1, l.opacity / 100)),
-                blendMode: mapBlendModeToPsd(l.blendMode),
-                canvas,
-              };
-            })
+        ? buildLayerTree((l) => {
+            const canvas = renderSingleLayerCanvas(doc, l);
+            tempCanvases.push(canvas);
+            return { canvas };
+          })
         : [
             {
               name: 'Background',
@@ -1107,21 +2417,17 @@ export function exportDocumentToPsd(doc: DocumentState, includeLayers = true, as
         {
           width: doc.width,
           height: doc.height,
+          colorMode: writeColorMode,
+          bitsPerChannel: writeBitsPerChannel,
           canvas: compositeCanvas,
           children,
-          imageResources: {
-            resolutionInfo: {
-              horizontalResolution: safeDpi,
-              horizontalResolutionUnit: 'PPI',
-              widthUnit: 'Inches',
-              verticalResolution: safeDpi,
-              verticalResolutionUnit: 'PPI',
-              heightUnit: 'Inches',
-            },
-            ...(embeddedXmp ? { xmpMetadata: embeddedXmp } : {}),
-          },
+          imageResources: buildImageResources(),
         },
-        asPsb ? { psb: true, compress: true } : undefined
+        {
+          ...(asPsb ? { psb: true } : {}),
+          ...(useZipCompression ? { compress: true } : {}),
+          ...(options.generateThumbnail ? { generateThumbnail: true } : {}),
+        }
       );
       return new Uint8Array(buffer);
     } finally {
@@ -1132,7 +2438,7 @@ export function exportDocumentToPsd(doc: DocumentState, includeLayers = true, as
     }
   }
 
-  // Strip-based ImageData path for 115.2 MP and >16,384 px PSD/PSB documents (no giant <canvas> allocation)
+  // Strip-based ImageData path for huge & headless PSD/PSB documents (no giant <canvas> allocation)
   const compositeData = renderDocRegionToUint8Clamped(doc, 0, 0, doc.width, doc.height);
   const compositeImageData = {
     width: doc.width,
@@ -1140,12 +2446,11 @@ export function exportDocumentToPsd(doc: DocumentState, includeLayers = true, as
     data: compositeData,
   } as unknown as ImageData;
 
-  const children: PsdLayer[] = [];
+  let children: PsdLayer[] = [];
   if (includeLayers) {
     let allocatedLayerBytes = compositeData.byteLength;
     const MAX_TOTAL_PSD_BYTES = 1_350_000_000;
-    for (const l of doc.layers) {
-      if (l.type === 'group' || l.type === 'adjustment') continue;
+    children = buildLayerTree((l) => {
       const bounds = getLayerBounds(l, doc.width, doc.height);
       const bx = Math.max(0, Math.floor(bounds.x));
       const by = Math.max(0, Math.floor(bounds.y));
@@ -1155,13 +2460,18 @@ export function exportDocumentToPsd(doc: DocumentState, includeLayers = true, as
       const bh = Math.max(0, by2 - by);
       const estLayerBytes = bw * bh * 4;
       if (bw === 0 || bh === 0 || allocatedLayerBytes + estLayerBytes > MAX_TOTAL_PSD_BYTES) {
-        children.push({
-          name: l.name,
-          hidden: !l.visible,
-          opacity: Math.max(0, Math.min(1, l.opacity / 100)),
-          blendMode: mapBlendModeToPsd(l.blendMode),
-        });
-        continue;
+        if (l.pixels) {
+          return {
+            left: 0,
+            top: 0,
+            imageData: {
+              width: l.pixels.width,
+              height: l.pixels.height,
+              data: new Uint8ClampedArray(l.pixels.data),
+            } as unknown as ImageData,
+          };
+        }
+        return {};
       }
       allocatedLayerBytes += estLayerBytes;
       const singleDoc: DocumentState = {
@@ -1169,16 +2479,12 @@ export function exportDocumentToPsd(doc: DocumentState, includeLayers = true, as
         layers: [{ ...l, visible: true, opacity: 100, blendMode: 'normal', clippingMask: false }],
       };
       const layerData = renderDocRegionToUint8Clamped(singleDoc, bx, by, bw, bh);
-      children.push({
-        name: l.name,
-        hidden: !l.visible,
-        opacity: Math.max(0, Math.min(1, l.opacity / 100)),
-        blendMode: mapBlendModeToPsd(l.blendMode),
+      return {
         left: bx,
         top: by,
         imageData: { width: bw, height: bh, data: layerData } as unknown as ImageData,
-      });
-    }
+      };
+    });
   } else {
     children.push({
       name: 'Background',
@@ -1195,21 +2501,16 @@ export function exportDocumentToPsd(doc: DocumentState, includeLayers = true, as
     {
       width: doc.width,
       height: doc.height,
+      colorMode: writeColorMode,
+      bitsPerChannel: writeBitsPerChannel,
       imageData: compositeImageData,
       children,
-      imageResources: {
-        resolutionInfo: {
-          horizontalResolution: safeDpi,
-          horizontalResolutionUnit: 'PPI',
-          widthUnit: 'Inches',
-          verticalResolution: safeDpi,
-          verticalResolutionUnit: 'PPI',
-          heightUnit: 'Inches',
-        },
-        ...(embeddedXmp ? { xmpMetadata: embeddedXmp } : {}),
-      },
+      imageResources: buildImageResources(),
     },
-    asPsb ? { psb: true, compress: true } : { compress: true }
+    {
+      ...(asPsb ? { psb: true } : {}),
+      compress: useZipCompression,
+    }
   );
   clearAllMemoryPools();
   return new Uint8Array(buffer);
@@ -1568,7 +2869,12 @@ export async function exportDocumentAsBlob(
       return { blob, extension: 'pdf', warnings };
     }
     if (format === 'psd' || format === 'psb') {
-      const bytes = exportDocumentToPsd(doc, includeLayers, format === 'psb');
+      const bytes = exportDocumentToPsd(doc, includeLayers, format === 'psb', {
+        embedXmp: opts.embedXmpInPsd,
+        exportNativeLayers: opts.exportPsdNativeLayers,
+        compression: opts.psdCompression,
+        generateThumbnail: opts.generateThumbnail,
+      });
       task.complete(`${format.toUpperCase()} binary packaged`);
       return {
         blob: new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' }),
@@ -1656,10 +2962,11 @@ export async function exportDocumentAsBlob(
       }
       if (format === 'tiff') {
         const embeddedJson = includeLayers ? serializeDocumentInternal(doc, false) : undefined;
+        const iccProfileBytes = doc.iccProfileBytesBase64 ? base64ToBytes(doc.iccProfileBytesBase64) : undefined;
         const tiff = encodeTIFF(
           { width: canvas.width, height: canvas.height, data: imgData.data },
           embeddedJson,
-          { dpi: doc.dpi || 72 }
+          { dpi: doc.dpi || 72, iccProfileBytes }
         );
         task.complete('TIFF exported');
         return { blob: new Blob([new Uint8Array(tiff)], { type: 'image/tiff' }), extension: 'tiff', warnings };

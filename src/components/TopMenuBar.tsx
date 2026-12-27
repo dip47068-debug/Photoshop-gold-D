@@ -348,25 +348,25 @@ const TopMenuBarInner: React.FC<TopMenuBarProps> = ({
     <>
       <header
         ref={barRef}
-        className="h-9 bg-[#1b1d21] border-b border-[#2b2e36] px-2 sm:px-3 flex items-center justify-between gap-2 select-none shrink-0 z-40 min-w-0"
+        className="h-[26px] bg-[#262626] border-b border-[#1c1c1c] px-1.5 sm:px-2 flex items-center justify-between gap-1.5 select-none shrink-0 z-40 min-w-0"
       >
-        <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1">
+        <div className="flex items-center gap-1 sm:gap-2 min-w-0 flex-1">
           <button
             type="button"
             onClick={onGoHome}
             title="Back to Home Screen"
-            className="flex items-center gap-1.5 sm:gap-2 pr-1.5 sm:pr-2 border-r border-[#2e323b] hover:opacity-90 transition-opacity cursor-pointer shrink-0"
+            className="flex items-center gap-1 pr-1.5 border-r border-[#3a3a3a] hover:opacity-90 transition-opacity cursor-pointer shrink-0 h-[18px]"
           >
-            <PdLogo size={20} />
-            <span className="hidden md:inline text-[12.5px] font-semibold tracking-tight text-white whitespace-nowrap">
-              PHOTOSHOP D
+            <PdLogo size={16} />
+            <span className="hidden lg:inline text-[10.5px] font-semibold tracking-tight text-[#ededed] whitespace-nowrap">
+              Photoshop D
             </span>
           </button>
 
           <nav
             role="menubar"
             aria-label="Application Menu"
-            className="flex items-center gap-0.5 overflow-x-auto scrollbar-none min-w-0"
+            className="flex items-center gap-0 overflow-x-auto scrollbar-none min-w-0"
           >
             {menus.map((menu) => {
               const isOpen = openMenuId === menu.id;
@@ -393,10 +393,10 @@ const TopMenuBarInner: React.FC<TopMenuBarProps> = ({
                       openMenuById(menu.id);
                     }
                   }}
-                  className={`shrink-0 px-1.5 sm:px-2.5 py-1 rounded text-[11.5px] sm:text-[12px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`shrink-0 px-1.5 py-[2px] rounded-[2px] text-[11px] leading-[16px] font-normal transition-colors whitespace-nowrap cursor-pointer ${
                     isOpen
                       ? 'bg-[#3875d7] text-white'
-                      : 'text-[#cbd5e1] hover:bg-[#2c3038] hover:text-white'
+                      : 'text-[#dcdcdc] hover:bg-[#3a3a3a] hover:text-white'
                   }`}
                 >
                   {menu.label}
@@ -411,7 +411,7 @@ const TopMenuBarInner: React.FC<TopMenuBarProps> = ({
                   closeAllMenus();
                   onOpenAdmin();
                 }}
-                className="shrink-0 px-2 sm:px-2.5 py-1 rounded text-[11.5px] sm:text-[12px] font-medium text-emerald-300 hover:bg-emerald-900/50 hover:text-emerald-200 transition-colors whitespace-nowrap cursor-pointer"
+                className="shrink-0 px-1.5 py-[2px] rounded-[2px] text-[11px] leading-[16px] font-normal text-emerald-300 hover:bg-emerald-900/50 hover:text-emerald-200 transition-colors whitespace-nowrap cursor-pointer"
               >
                 Admin
               </button>
@@ -419,31 +419,31 @@ const TopMenuBarInner: React.FC<TopMenuBarProps> = ({
           </nav>
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           {documentName && (
-            <span className="hidden xl:inline text-[11px] text-[#94a3b8] truncate max-w-[180px] mr-1">
+            <span className="hidden 2xl:inline text-[10px] text-[#9e9e9e] truncate max-w-[160px] mr-1">
               {documentName}
             </span>
           )}
           <button
             type="button"
             onClick={onOpenTemplates}
-            className="hidden sm:inline-flex px-2 sm:px-2.5 py-1 rounded text-[11.5px] sm:text-[12px] font-medium text-[#cbd5e1] bg-[#252830] hover:bg-[#30343e] border border-[#323640] transition-colors whitespace-nowrap cursor-pointer"
+            className="hidden sm:inline-flex px-1.5 py-[2px] rounded-[2px] text-[10.5px] leading-[15px] font-normal text-[#dcdcdc] bg-[#333333] hover:bg-[#404040] border border-[#444444] transition-colors whitespace-nowrap cursor-pointer"
           >
             Templates
           </button>
           <button
             type="button"
             onClick={onOpenAiStudio}
-            className="px-2 sm:px-2.5 py-1 rounded text-[11.5px] sm:text-[12px] font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] flex items-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+            className="px-1.5 py-[2px] rounded-[2px] text-[10.5px] leading-[15px] font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer"
           >
-            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+            <Sparkles className="w-3 h-3 shrink-0" />
             <span className="hidden sm:inline">AI Studio</span>
             <span className="sm:hidden">AI</span>
           </button>
 
           {/* Profile Picture Round Avatar & Gallery Upload */}
-          <div ref={profileMenuRef} className="relative flex items-center">
+          <div ref={profileMenuRef} className="relative flex items-center ml-0.5">
             <input
               ref={profileInputRef}
               type="file"
@@ -468,12 +468,12 @@ const TopMenuBarInner: React.FC<TopMenuBarProps> = ({
               onClick={() => setProfileMenuOpen((v) => !v)}
               title="Profile Picture (Add from Gallery)"
               aria-label="Profile Picture Menu"
-              className="w-7 h-7 rounded-full overflow-hidden bg-[#2563eb] hover:ring-2 hover:ring-blue-400 border border-[#3b82f6]/70 flex items-center justify-center text-white text-xs font-bold transition-all shadow cursor-pointer shrink-0"
+              className="w-[19px] h-[19px] rounded-full overflow-hidden bg-[#2563eb] hover:ring-1 hover:ring-blue-400 border border-[#3b82f6]/70 flex items-center justify-center text-white text-[10px] font-bold transition-all cursor-pointer shrink-0"
             >
               {profileAvatar ? (
                 <img src={profileAvatar} alt="Profile" className="w-full h-full object-cover" />
               ) : (
-                <User className="w-4 h-4 text-white" />
+                <User className="w-3 h-3 text-white" />
               )}
             </button>
 
@@ -481,7 +481,7 @@ const TopMenuBarInner: React.FC<TopMenuBarProps> = ({
               <div
                 role="menu"
                 aria-label="Profile Picture Options"
-                className="absolute right-0 top-9 z-[1200] w-56 rounded-xl bg-[#1e2026] border border-[#323640] shadow-2xl p-2 text-xs text-[#e2e8f0]"
+                className="absolute right-0 top-7 z-[1200] w-56 rounded-lg bg-[#262626] border border-[#3e3e3e] shadow-2xl p-2 text-xs text-[#e5e5e5]"
               >
                 <div className="flex items-center gap-2.5 p-2 mb-1.5 border-b border-[#2b2e38]">
                   <div className="w-9 h-9 rounded-full overflow-hidden bg-[#2563eb]/30 border border-[#3b82f6]/60 flex items-center justify-center shrink-0">

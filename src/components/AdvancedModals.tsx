@@ -6,6 +6,7 @@ import { getLocalLicenseState, saveLocalLicenseState, mergeLicenseRecords } from
 import { fetchAllCloudLicenses, syncLocalLicensesToCloud } from '../utils/licenseCloudSync';
 import { AppPreferences, ColorMode, DocumentState, Layer, PixelBuffer, RecordedAction } from '../engine/types';
 import { ExportFormat, getExportCompatibilityWarnings } from '../engine/fileFormats';
+import { validateDocumentForExport } from '../engine/psdCompatibility';
 import { DESIGN_TEMPLATES, DesignTemplate } from '../engine/templates';
 import { DEFAULT_PREFERENCES } from '../engine/storage';
 import { applyFilterToBuffer, FilterParams } from '../engine/filters';
@@ -1175,6 +1176,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const supportsAlpha = format !== 'jpg';
   const feasibility = assessFormatExportFeasibility(doc.width, doc.height, doc.dpi, format);
   const compatWarnings = getExportCompatibilityWarnings(doc, format, supportsLayers ? includeLayers : false);
+  const validationReport = validateDocumentForExport(doc, format, supportsLayers ? includeLayers : false);
 
   return (
     <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
@@ -1225,19 +1227,23 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <label className="block space-y-1">
             <span>Format</span>
             <select value={format} onChange={(e) => setFormat(e.target.value as ExportFormat)} className="w-full bg-[#14161a] border border-[#323640] rounded px-2.5 py-2">
-              <option value="psdl">PHOTOSHOP D Tiled Large Project (.psdl)</option>
-              <option value="psd_d">PHOTOSHOP D Native Project (.psd_d)</option>
-              <option value="bigtiff">BigTIFF 64-bit Large Image (.btf)</option>
-              <option value="png">PNG (Lossless RGBA — Streaming)</option>
-              <option value="jpg">JPG / JPEG (Streaming up to 65,535 px)</option>
-              <option value="webp">WebP</option>
-              <option value="bmp">BMP (32-bit Bitmap)</option>
-              <option value="tiff">TIFF (Uncompressed RGBA — Streaming)</option>
-              <option value="svg">SVG (Vector + Embedded Raster)</option>
-              <option value="pdf">Photoshop PDF (Composite)</option>
-              <option value="pdf-unmerged">Non-Merged PDF (Separate Layers)</option>
-              <option value="psd">PSD (Photoshop Compatible Layers)</option>
-              <option value="psb">PSB (Large Document Format)</option>
+              <optgroup label="A. Editable Project Export (Layers Preserved)">
+                <option value="psd">PSD (Adobe Photoshop Compatible Layers)</option>
+                <option value="psb">PSB (Large Document Format — Layers)</option>
+                <option value="tiff">TIFF (Layered Uncompressed RGBA — ICC &amp; DPI)</option>
+                <option value="bigtiff">BigTIFF 64-bit Layered Image (.btf)</option>
+                <option value="pdf-unmerged">Editable PDF (Non-Merged Separate Layers)</option>
+                <option value="psd_d">PHOTOSHOP D Native Project (.psd_d)</option>
+                <option value="psdl">PHOTOSHOP D Tiled Large Project (.psdl)</option>
+              </optgroup>
+              <optgroup label="B. Final Image Export (Flat / Distribution)">
+                <option value="png">PNG (Lossless RGBA — Streaming)</option>
+                <option value="jpg">JPEG / JPG (Streaming up to 65,535 px)</option>
+                <option value="webp">WebP</option>
+                <option value="bmp">BMP (32-bit Bitmap)</option>
+                <option value="svg">SVG (Vector + Embedded Raster)</option>
+                <option value="pdf">Photoshop PDF (Composite / Flat Preview)</option>
+              </optgroup>
             </select>
           </label>
 
@@ -1359,10 +1365,43 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             }`}>
               {feasibility.message}
             </div>
+            <div className="bg-[#14161a] border border-[#2c303a] rounded p-2 space-y-1 text-[10.5px]">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-[#cbd5e1]">Pre-Export Integrity Check</span>
+                <span className={`font-mono ${validationReport.canProceed ? 'text-emerald-300' : 'text-red-300'}`}>
+                  {validationReport.isEditableFormat ? 'EDITABLE OUTPUT' : 'FLATTENED OUTPUT'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-0.5">
+                {validationReport.checks.map((c) => (
+                  <div key={c.id} className="flex items-center justify-between gap-2">
+                    <span className="text-[#9ca3af]">{c.label}</span>
+                    <span
+                      className={`font-mono truncate ${
+                        c.status === 'pass'
+                          ? 'text-emerald-300'
+                          : c.status === 'warn'
+                          ? 'text-amber-300'
+                          : 'text-red-300'
+                      }`}
+                    >
+                      {c.detail}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
             {compatWarnings.length > 0 && (
               <div className="text-[10.5px] rounded px-2.5 py-1.5 border bg-amber-950/45 border-amber-700/60 text-amber-200 space-y-0.5">
                 {compatWarnings.map((w, idx) => (
                   <div key={idx}>{w}</div>
+                ))}
+              </div>
+            )}
+            {validationReport.errors.length > 0 && (
+              <div className="text-[10.5px] rounded px-2.5 py-1.5 border bg-red-950/50 border-red-700/60 text-red-200 space-y-0.5">
+                {validationReport.errors.map((e, idx) => (
+                  <div key={idx}>{e}</div>
                 ))}
               </div>
             )}
@@ -1377,6 +1416,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <button type="button" onClick={onClose} className="px-3 py-1.5 rounded bg-[#272a33]">Cancel</button>
             <button
               type="button"
+              disabled={!validationReport.canProceed}
               onClick={() => {
                 onExport(format, quality / 100, {
                   strategy,
@@ -1388,7 +1428,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 });
                 onClose();
               }}
-              className="px-4 py-1.5 rounded bg-[#2563eb] text-white font-medium flex items-center gap-1.5"
+              className="px-4 py-1.5 rounded bg-[#2563eb] disabled:opacity-45 disabled:cursor-not-allowed text-white font-medium flex items-center gap-1.5"
             >
               <Download className="w-3.5 h-3.5" /> Export Verified File
             </button>
@@ -1415,7 +1455,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
   onOpenCloudStorage,
 }) => {
   const [draft, setDraft] = useState<AppPreferences>(() => JSON.parse(JSON.stringify(prefs)));
-  const [tab, setTab] = useState<'general' | 'cloudInfra' | 'performance' | 'tools' | 'fileHandling' | 'guides' | 'transparency' | 'shortcuts'>('general');
+  const [tab, setTab] = useState<'general' | 'cloudInfra' | 'performance' | 'tools' | 'fileHandling' | 'color' | 'guides' | 'transparency' | 'shortcuts'>('general');
   const [firebaseUser, setFirebaseUser] = useState<User | null>(() => auth.currentUser);
   const [syncing, setSyncing] = useState(false);
   const [cloudMsg, setCloudMsg] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
@@ -1465,6 +1505,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                 ['performance', 'Performance'],
                 ['tools', 'Tools & Cursors'],
                 ['fileHandling', 'File Handling'],
+                ['color', 'Color & ICC'],
                 ['guides', 'Guides, Grid & Units'],
                 ['transparency', 'Transparency & Color'],
                 ['shortcuts', 'Keyboard Shortcuts'],
@@ -2123,6 +2164,177 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     <option value="downloads">Browser Downloads Folder</option>
                   </select>
                 </label>
+
+                <div className="pt-3 mt-3 border-t border-[#2b2e38] space-y-2.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-sky-400">
+                    Adobe Photoshop Compatibility &amp; Round-Trip
+                  </div>
+                  <label className="flex items-center justify-between gap-3">
+                    <span>Confirm Before Ctrl+S Replaces Original File</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.fileHandling.confirmBeforeOverwriteOriginal)}
+                      onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, confirmBeforeOverwriteOriginal: e.target.checked } })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3">
+                    <span>Keep Recovery Backup Before Overwrite</span>
+                    <input
+                      type="checkbox"
+                      checked={draft.fileHandling.keepRecoveryBackupOnOverwrite !== false}
+                      onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, keepRecoveryBackupOnOverwrite: e.target.checked } })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3">
+                    <span>Preserve Unsupported PSD/PSB Source Data</span>
+                    <input
+                      type="checkbox"
+                      checked={draft.fileHandling.preserveUnsupportedPsdData !== false}
+                      onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, preserveUnsupportedPsdData: e.target.checked } })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3">
+                    <span>Export Native Groups, Text, Masks, Adjustments &amp; fx</span>
+                    <input
+                      type="checkbox"
+                      checked={draft.fileHandling.exportPsdNativeLayers !== false}
+                      onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, exportPsdNativeLayers: e.target.checked } })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3">
+                    <span>Embed Lossless Photoshop D State in PSD/PSB XMP</span>
+                    <input
+                      type="checkbox"
+                      checked={draft.fileHandling.embedXmpProjectInPsd !== false}
+                      onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, embedXmpProjectInPsd: e.target.checked } })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3">
+                    <span>PSD / PSB Compression</span>
+                    <select
+                      value={draft.fileHandling.psdCompression ?? 'rle'}
+                      onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, psdCompression: e.target.value as 'rle' | 'zip' } })}
+                      className="bg-[#14161a] border border-[#323640] rounded px-2 py-1"
+                    >
+                      <option value="rle">RLE (Max Compatibility)</option>
+                      <option value="zip">ZIP (Smaller File Size)</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center justify-between gap-3">
+                    <span>Warn on Missing Fonts (Never Silently Replace)</span>
+                    <input
+                      type="checkbox"
+                      checked={draft.fileHandling.warnOnMissingFonts !== false}
+                      onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, warnOnMissingFonts: e.target.checked } })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3">
+                    <span>Compare Imported PSD Composite vs Render</span>
+                    <input
+                      type="checkbox"
+                      checked={draft.fileHandling.autoComparePsdComposite !== false}
+                      onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, autoComparePsdComposite: e.target.checked } })}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3">
+                    <span>Show Compatibility Report on Import</span>
+                    <input
+                      type="checkbox"
+                      checked={draft.fileHandling.showCompatibilityReportOnImport !== false}
+                      onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, showCompatibilityReportOnImport: e.target.checked } })}
+                    />
+                  </label>
+                </div>
+              </>
+            )}
+
+            {tab === 'color' && (
+              <>
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-sky-400">
+                  Color Management &amp; ICC Profiles
+                </div>
+                <label className="flex items-center justify-between gap-3">
+                  <span>Embedded ICC Profile Policy</span>
+                  <select
+                    value={draft.fileHandling.iccProfilePolicy ?? 'preserve'}
+                    onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, iccProfilePolicy: e.target.value as 'preserve' | 'convert-to-working' | 'ask' } })}
+                    className="bg-[#14161a] border border-[#323640] rounded px-2 py-1"
+                  >
+                    <option value="preserve">Preserve Embedded Profile (Recommended)</option>
+                    <option value="ask">Ask Before Converting</option>
+                    <option value="convert-to-working">Convert to Working Space</option>
+                  </select>
+                </label>
+                <label className="flex items-center justify-between gap-3">
+                  <span>Working RGB Color Space</span>
+                  <select
+                    value={draft.colorManagement?.workingSpace ?? 'sRGB IEC61966-2.1'}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        colorManagement: {
+                          workingSpace: e.target.value as 'sRGB IEC61966-2.1' | 'Adobe RGB (1998)' | 'Display P3',
+                          renderingIntent: draft.colorManagement?.renderingIntent ?? 'perceptual',
+                          blackPointCompensation: draft.colorManagement?.blackPointCompensation ?? true,
+                        },
+                      })
+                    }
+                    className="bg-[#14161a] border border-[#323640] rounded px-2 py-1"
+                  >
+                    <option value="sRGB IEC61966-2.1">sRGB IEC61966-2.1</option>
+                    <option value="Adobe RGB (1998)">Adobe RGB (1998)</option>
+                    <option value="Display P3">Display P3</option>
+                  </select>
+                </label>
+                <label className="flex items-center justify-between gap-3">
+                  <span>Rendering Intent</span>
+                  <select
+                    value={draft.colorManagement?.renderingIntent ?? 'perceptual'}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        colorManagement: {
+                          workingSpace: draft.colorManagement?.workingSpace ?? 'sRGB IEC61966-2.1',
+                          renderingIntent: e.target.value as 'perceptual' | 'relative-colorimetric' | 'saturation',
+                          blackPointCompensation: draft.colorManagement?.blackPointCompensation ?? true,
+                        },
+                      })
+                    }
+                    className="bg-[#14161a] border border-[#323640] rounded px-2 py-1"
+                  >
+                    <option value="perceptual">Perceptual</option>
+                    <option value="relative-colorimetric">Relative Colorimetric</option>
+                    <option value="saturation">Saturation</option>
+                  </select>
+                </label>
+                <label className="flex items-center justify-between gap-3">
+                  <span>Black Point Compensation</span>
+                  <input
+                    type="checkbox"
+                    checked={draft.colorManagement?.blackPointCompensation !== false}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        colorManagement: {
+                          workingSpace: draft.colorManagement?.workingSpace ?? 'sRGB IEC61966-2.1',
+                          renderingIntent: draft.colorManagement?.renderingIntent ?? 'perceptual',
+                          blackPointCompensation: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-3">
+                  <span>Missing Font Handling</span>
+                  <input
+                    type="checkbox"
+                    checked={draft.fileHandling.warnOnMissingFonts !== false}
+                    onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, warnOnMissingFonts: e.target.checked } })}
+                  />
+                </label>
+                <p className="text-[11px] text-[#9ca3af] leading-relaxed pt-1">
+                  Original ICC profile bytes and missing font names are retained across PSD, PSB, and native round-trips without silent conversion or substitution.
+                </p>
               </>
             )}
 

@@ -87,9 +87,16 @@ import {
   decodeTIFFWithLayers,
   extractLayeredPdfDocument,
   importPsdBuffer,
+  inspectPdfBytes,
   serializeDocumentInternal,
   serializeNativeProject,
 } from './engine/fileFormats';
+import {
+  PsdCompatibilityReport,
+  detectInstalledFonts,
+  getPsdCompatibilitySettingsFromPrefs,
+  summarizeDocumentLayers,
+} from './engine/psdCompatibility';
 import { backgroundTaskManager, BackgroundTaskRecord } from './engine/taskManager';
 import {
   assessLargeProjectSupport,
@@ -280,7 +287,26 @@ type ActiveModal =
   | { type: 'large-format-config' }
   | { type: 'framework-border' }
   | { type: 'document-settings' }
-  | { type: 'psd-report'; warnings: string[] };
+  | { type: 'psd-report'; warnings: string[]; compatibility?: PsdCompatibilityReport };
+
+function upsertDocumentById(prev: DocumentState[], next: DocumentState): DocumentState[] {
+  const idx = prev.findIndex((d) => d.id === next.id);
+  if (idx === -1) return [...prev, next];
+  const copy = prev.slice();
+  copy[idx] = next;
+  return copy;
+}
+
+function dedupeDocumentsById(list: DocumentState[]): DocumentState[] {
+  const seen = new Set<string>();
+  const out: DocumentState[] = [];
+  for (const d of list) {
+    if (seen.has(d.id)) continue;
+    seen.add(d.id);
+    out.push(d);
+  }
+  return out;
+}
 
 export default function App() {
   const [documents, setDocuments] = useState<DocumentState[]>(() => [createStarterStudioDocument()]);
@@ -313,8 +339,23 @@ export default function App() {
   } | null>(null);
 
   const [dockWidth, setDockWidth] = useState(() =>
-    typeof window !== 'undefined' ? (window.innerWidth < 1200 ? 256 : window.innerWidth < 1440 ? 280 : 304) : 304
+    typeof window !== 'undefined'
+      ? window.innerWidth < 1280
+        ? 216
+        : window.innerWidth < 1440
+        ? 228
+        : window.innerWidth < 1920
+        ? 240
+        : window.innerWidth < 2560
+        ? 248
+        : 264
+      : 240
   );
+  const [dockCollapsed, setDockCollapsed] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 960 : false
+  );
+  const [maxCanvasActive, setMaxCanvasActive] = useState(false);
+  const preMaxCanvasRef = useRef<{ dockCollapsed: boolean; visiblePanels: PanelId[] } | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(() =>
     typeof window !== 'undefined' ? { width: window.innerWidth, height: window.innerHeight } : { width: 1440, height: 900 }
   );
@@ -338,16 +379,18 @@ export default function App() {
       return Math.max(0.75, Math.min(1.5, preferences.general.uiScale || 1));
     }
     const { width, height } = viewportSize;
-    if (width < 1100 || height < 680) return 0.85;
-    if (width < 1380 || height < 768) return 0.92;
-    if (width >= 2200) return 1.1;
+    if (width < 1100 || height < 680) return 0.86;
+    if (width <= 1380 || height <= 768) return 0.94;
+    if (width <= 1620 || height <= 900) return 0.98;
+    if (width >= 3200) return 1.12;
+    if (width >= 2400) return 1.05;
     return 1;
   }, [preferences.general.screenFitMode, preferences.general.uiScale, viewportSize]);
   const [visiblePanels, setVisiblePanels] = useState<PanelId[]>([
-    'navigator', 'info', 'color', 'properties', 'layers', 'character', 'history', 'brushes',
+    'navigator', 'color', 'properties', 'layers', 'history', 'brushes',
   ]);
   const [panelOrder, setPanelOrder] = useState<PanelId[]>([
-    'navigator', 'info', 'color', 'swatches', 'properties', 'layers', 'history', 'brushes', 'character', 'actions', 'channels', 'paths',
+    'navigator', 'info', 'color', 'swatches', 'gradients', 'adjustments', 'properties', 'layers', 'history', 'brushes', 'character', 'libraries', 'actions', 'channels', 'paths',
   ]);
   const [focusPropertiesToken, setFocusPropertiesToken] = useState(0);
 
@@ -459,6 +502,12 @@ export default function App() {
   });
   const [lockReasonMessage, setLockReasonMessage] = useState<string | null>(null);
   const [showAdminModal, setShowAdminModal] = useState<boolean>(false);
+  const [pendingOverwritePrompt, setPendingOverwritePrompt] = useState<{
+    docId: string;
+    fileName: string;
+    format: ExportFormat;
+  } | null>(null);
+  const skipOverwriteConfirmOnceRef = useRef(false);
   const [showAdminAuthGate, setShowAdminAuthGate] = useState<boolean>(false);
   const showAdminModalRef = useRef<boolean>(showAdminModal);
   showAdminModalRef.current = showAdminModal;
@@ -716,11 +765,14 @@ export default function App() {
 
   const computeFitZoom = useCallback(
     (docW: number, docH: number, mode: 'contain' | 'width' | 'height' = 'contain') => {
-      const availW = Math.max(240, window.innerWidth - 420);
-      const availH = Math.max(200, window.innerHeight - 170);
-      return computeFitZoomForViewport(docW, docH, availW, availH, mode, 0.92);
+      const leftChrome = preferences.general.compactToolbar === 'double' ? 58 : 34;
+      const rightChrome = dockCollapsed ? 26 : Math.max(196, Math.min(dockWidth, Math.round(window.innerWidth * 0.28)));
+      const rulerChrome = preferences.guidesAndGrids.showRulers ? 16 : 0;
+      const availW = Math.max(240, window.innerWidth - leftChrome - rightChrome - rulerChrome - 16);
+      const availH = Math.max(200, window.innerHeight - 100 - rulerChrome - 16);
+      return computeFitZoomForViewport(docW, docH, availW, availH, mode, 0.94);
     },
-    []
+    [dockCollapsed, dockWidth, preferences.general.compactToolbar, preferences.guidesAndGrids.showRulers]
   );
 
   // Auto-show 8-handle crop boundary (or 4-corner perspective quad) when Crop tool is selected
@@ -2198,7 +2250,7 @@ export default function App() {
                 includeAlpha: true,
               });
             }
-            setDocuments((prev) => [...prev, loaded]);
+            setDocuments((prev) => upsertDocumentById(prev, loaded));
             setActiveDocId(loaded.id);
             setShowHome(false);
             importTask.complete(`Opened ${res.verifiedTiles} verified tiles`);
@@ -2228,7 +2280,7 @@ export default function App() {
                 includeAlpha: true,
               });
             }
-            setDocuments((prev) => [...prev, loaded]);
+            setDocuments((prev) => upsertDocumentById(prev, loaded));
             setActiveDocId(loaded.id);
             setShowHome(false);
             importTask.complete('Native project loaded');
@@ -2243,7 +2295,14 @@ export default function App() {
           if (ext === 'psd' || ext === 'psb') {
             importTask.update({ detail: 'Parsing Photoshop PSD/PSB channels...', progress: 45 });
             const buf = await file.arrayBuffer();
-            const report = importPsdBuffer(buf, file.name);
+            const compatPrefs = getPsdCompatibilitySettingsFromPrefs(preferences);
+            const report = importPsdBuffer(buf, file.name, {
+              preserveUnsupportedData: compatPrefs.preserveUnsupportedPsdData,
+              autoCompareComposite: compatPrefs.autoComparePsdComposite,
+              warnOnMissingFonts: compatPrefs.warnOnMissingFonts,
+              iccProfilePolicy: compatPrefs.iccProfilePolicy,
+              workingColorProfile: preferences.colorManagement?.workingSpace,
+            });
             if (hasNativeLink && !asLayerOnly) {
               bindDocFileHandle(report.document.id, {
                 handle: linkedHandle,
@@ -2255,17 +2314,25 @@ export default function App() {
                 includeAlpha: true,
               });
             }
-            setDocuments((prev) => [...prev, report.document]);
+            setDocuments((prev) => upsertDocumentById(prev, report.document));
             setActiveDocId(report.document.id);
             setShowHome(false);
             importTask.complete(`${ext.toUpperCase()} imported (${report.document.layers.length} layers)`);
-            if (report.warnings.length > 0) {
-              setActiveModal({ type: 'psd-report', warnings: report.warnings });
+            const hasIssues =
+              report.warnings.length > 0 ||
+              (report.compatibility?.missingFonts.length ?? 0) > 0 ||
+              (report.compatibility?.unsupportedFeatures.length ?? 0) > 0;
+            if (hasIssues && compatPrefs.showCompatibilityReportOnImport) {
+              setActiveModal({
+                type: 'psd-report',
+                warnings: report.warnings,
+                compatibility: report.compatibility,
+              });
             } else {
               notify(
                 hasNativeLink
-                  ? `Opened ${ext.toUpperCase()} "${file.name}" — Ctrl+S overwrites this file`
-                  : `Imported ${ext.toUpperCase()} "${file.name}"`
+                  ? `Opened ${ext.toUpperCase()} "${file.name}" (${report.document.layers.length} layers) — Ctrl+S overwrites this file`
+                  : `Imported ${ext.toUpperCase()} "${file.name}" (${report.document.layers.length} layers)`
               );
             }
             continue;
@@ -2274,6 +2341,7 @@ export default function App() {
           if (ext === 'pdf') {
             importTask.update({ detail: 'Reading layered PDF stream...', progress: 45 });
             const pdfBytes = new Uint8Array(await file.arrayBuffer());
+            const pdfInspection = inspectPdfBytes(pdfBytes, file.name);
             let restored = extractLayeredPdfDocument(pdfBytes, file.name);
             let sourceWasFlattenedPdf = false;
             if (!restored) {
@@ -2324,7 +2392,7 @@ export default function App() {
                 restored = createDocumentFromDimensions(file.name.replace(/\.[^.]+$/, ''), pageBuf.width, pageBuf.height, 72, 'transparent', [
                   {
                     id: `layer_pdf_${Date.now()}`,
-                    name: 'PDF Page 1',
+                    name: 'PDF Page 1 (Flattened)',
                     type: 'pixel',
                     visible: true,
                     locked: false,
@@ -2356,15 +2424,48 @@ export default function App() {
                 sourceWasFlattenedPdf,
               });
             }
-            setDocuments((prev) => [...prev, restored]);
+            setDocuments((prev) => upsertDocumentById(prev, restored));
             setActiveDocId(restored.id);
             setShowHome(false);
             importTask.complete('PDF loaded');
-            notify(
-              hasNativeLink
-                ? `Opened ${sourceWasFlattenedPdf ? 'flattened ' : 'layered '}PDF "${file.name}" (${restored.layers.length} layers) — Ctrl+S overwrites this file`
-                : `Opened ${sourceWasFlattenedPdf ? 'flattened ' : 'layered '}PDF "${file.name}" (${restored.layers.length} layers)`
-            );
+            if (sourceWasFlattenedPdf && preferences.fileHandling.showCompatibilityReportOnImport !== false) {
+              const counts = summarizeDocumentLayers(restored);
+              setActiveModal({
+                type: 'psd-report',
+                warnings: pdfInspection.warnings,
+                compatibility: {
+                  sourceFormat: 'pdf',
+                  fileName: file.name,
+                  width: restored.width,
+                  height: restored.height,
+                  dpi: restored.dpi,
+                  colorMode: restored.colorMode,
+                  bitDepth: 8,
+                  iccProfileName: pdfInspection.hasIccProfile ? 'Embedded ICC detected' : 'None detected',
+                  hasEmbeddedIcc: pdfInspection.hasIccProfile,
+                  ...counts,
+                  alphaChannelCount: 0,
+                  guideCount: 0,
+                  missingFonts: [],
+                  installedFonts: pdfInspection.fontNames,
+                  unsupportedFeatures: [
+                    {
+                      layerName: 'Document',
+                      feature: `Flattened External PDF (${pdfInspection.pageCount} page${pdfInspection.pageCount > 1 ? 's' : ''})`,
+                      preservation: 'Opened as page artwork — not mislabeled as Photoshop layers',
+                    },
+                  ],
+                  warnings: pdfInspection.warnings,
+                  usedLosslessXmp: false,
+                },
+              });
+            } else {
+              notify(
+                hasNativeLink
+                  ? `Opened ${sourceWasFlattenedPdf ? 'flattened ' : 'layered '}PDF "${file.name}" (${restored.layers.length} layers) — Ctrl+S overwrites this file`
+                  : `Opened ${sourceWasFlattenedPdf ? 'flattened ' : 'layered '}PDF "${file.name}" (${restored.layers.length} layers)`
+              );
+            }
             continue;
           }
 
@@ -2387,15 +2488,42 @@ export default function App() {
                   includeAlpha: true,
                 });
               }
-              setDocuments((prev) => [...prev, restored]);
+              setDocuments((prev) => upsertDocumentById(prev, restored));
               setActiveDocId(restored.id);
               setShowHome(false);
               importTask.complete(`Opened layered ${inspected.isBigTiff ? 'BigTIFF' : 'TIFF'}`);
-              notify(
-                hasNativeLink
-                  ? `Opened layered ${inspected.isBigTiff ? 'BigTIFF' : 'TIFF'} "${file.name}" (${restored.layers.length} layers) — Ctrl+S overwrites this file`
-                  : `Opened layered ${inspected.isBigTiff ? 'BigTIFF' : 'TIFF'} "${file.name}" (${restored.layers.length} layers)`
-              );
+              if (decodedTiff.warnings.length > 0 && preferences.fileHandling.showCompatibilityReportOnImport !== false) {
+                const counts = summarizeDocumentLayers(restored);
+                setActiveModal({
+                  type: 'psd-report',
+                  warnings: decodedTiff.warnings,
+                  compatibility: {
+                    sourceFormat: inspected.isBigTiff ? 'bigtiff' : 'tiff',
+                    fileName: file.name,
+                    width: restored.width,
+                    height: restored.height,
+                    dpi: restored.dpi,
+                    colorMode: restored.colorMode,
+                    bitDepth: restored.bitDepth || 8,
+                    iccProfileName: restored.colorProfile,
+                    hasEmbeddedIcc: Boolean(restored.iccProfileBytesBase64),
+                    ...counts,
+                    alphaChannelCount: restored.alphaChannelNames?.length ?? 0,
+                    guideCount: restored.guides.length,
+                    missingFonts: [],
+                    installedFonts: [],
+                    unsupportedFeatures: [],
+                    warnings: decodedTiff.warnings,
+                    usedLosslessXmp: false,
+                  },
+                });
+              } else {
+                notify(
+                  hasNativeLink
+                    ? `Opened layered ${inspected.isBigTiff ? 'BigTIFF' : 'TIFF'} "${file.name}" (${restored.layers.length} layers) — Ctrl+S overwrites this file`
+                    : `Opened layered ${inspected.isBigTiff ? 'BigTIFF' : 'TIFF'} "${file.name}" (${restored.layers.length} layers)`
+                );
+              }
               continue;
             }
             if (decodedTiff.pixels) {
@@ -2891,6 +3019,29 @@ export default function App() {
           if (linked) {
             const targetFormat: ExportFormat =
               preferences.fileHandling.preserveFormatOnCtrlS === false ? 'psd_d' : linked.format;
+            const compatPrefs = getPsdCompatibilitySettingsFromPrefs(preferences);
+            if (
+              compatPrefs.confirmBeforeOverwriteOriginal &&
+              !skipOverwriteConfirmOnceRef.current &&
+              (targetFormat === 'psd' || targetFormat === 'psb' || targetFormat === 'tiff' || targetFormat === 'bigtiff')
+            ) {
+              savingDocIdsRef.current.delete(activeDoc.id);
+              saveTask.complete('Awaiting overwrite confirmation');
+              setPendingOverwritePrompt({
+                docId: activeDoc.id,
+                fileName: linked.fileName,
+                format: targetFormat,
+              });
+              return;
+            }
+            skipOverwriteConfirmOnceRef.current = false;
+            if (compatPrefs.keepRecoveryBackupOnOverwrite && preferences.fileHandling.enableRecovery) {
+              try {
+                await saveAutosaveDocuments([activeDoc]);
+              } catch {
+                // Non-fatal backup failure; proceed to atomic validated write
+              }
+            }
             if (linked.nativePath && hasNativeElectronFs()) {
               try {
                 const { blob, warnings } = await exportDocumentAsBlob(activeDoc, targetFormat, {
@@ -2899,6 +3050,9 @@ export default function App() {
                   includeAlpha: linked.includeAlpha,
                   maxTileDim: preferences.performance.exportTileSize ?? 4096,
                   preferStreaming: preferences.performance.preferStreamingExport !== false,
+                  embedXmpInPsd: compatPrefs.embedXmpProjectInPsd,
+                  exportPsdNativeLayers: compatPrefs.exportPsdNativeLayers,
+                  psdCompression: compatPrefs.psdCompression,
                 });
                 const bytes = new Uint8Array(await blob.arrayBuffer());
                 const headerCheck = validateDocumentBytesHeader(bytes, targetFormat);
@@ -2953,6 +3107,9 @@ export default function App() {
                   includeAlpha: linked.includeAlpha,
                   maxTileDim: preferences.performance.exportTileSize ?? 4096,
                   preferStreaming: preferences.performance.preferStreamingExport !== false,
+                  embedXmpInPsd: compatPrefs.embedXmpProjectInPsd,
+                  exportPsdNativeLayers: compatPrefs.exportPsdNativeLayers,
+                  psdCompression: compatPrefs.psdCompression,
                 });
                 const bytes = new Uint8Array(await blob.arrayBuffer());
                 const headerCheck = validateDocumentBytesHeader(bytes, targetFormat);
@@ -3021,12 +3178,16 @@ export default function App() {
                     format === 'pdf-unmerged',
                   includeAlpha: true,
                 };
+                const compatPrefs = getPsdCompatibilitySettingsFromPrefs(preferences);
                 const { blob, warnings } = await exportDocumentAsBlob(activeDoc, format, {
                   quality: info.quality,
                   includeLayers: info.includeLayers,
                   includeAlpha: info.includeAlpha,
                   maxTileDim: preferences.performance.exportTileSize ?? 4096,
                   preferStreaming: preferences.performance.preferStreamingExport !== false,
+                  embedXmpInPsd: compatPrefs.embedXmpProjectInPsd,
+                  exportPsdNativeLayers: compatPrefs.exportPsdNativeLayers,
+                  psdCompression: compatPrefs.psdCompression,
                 });
                 const bytes = new Uint8Array(await blob.arrayBuffer());
                 const headerCheck = validateDocumentBytesHeader(bytes, format);
@@ -3075,12 +3236,16 @@ export default function App() {
                   format === 'pdf-unmerged',
                 includeAlpha: true,
               };
+              const compatPrefs = getPsdCompatibilitySettingsFromPrefs(preferences);
               const { blob, warnings } = await exportDocumentAsBlob(activeDoc, format, {
                 quality: info.quality,
                 includeLayers: info.includeLayers,
                 includeAlpha: info.includeAlpha,
                 maxTileDim: preferences.performance.exportTileSize ?? 4096,
                 preferStreaming: preferences.performance.preferStreamingExport !== false,
+                embedXmpInPsd: compatPrefs.embedXmpProjectInPsd,
+                exportPsdNativeLayers: compatPrefs.exportPsdNativeLayers,
+                psdCompression: compatPrefs.psdCompression,
               });
               const bytes = new Uint8Array(await blob.arrayBuffer());
               const headerCheck = validateDocumentBytesHeader(bytes, format);
@@ -3298,12 +3463,16 @@ export default function App() {
       }
 
       try {
+        const compatPrefs = getPsdCompatibilitySettingsFromPrefs(preferences);
         const { blob, extension, warnings } = await exportDocumentAsBlob(targetDoc, format, {
           quality,
           includeLayers,
           includeAlpha,
           maxTileDim: effectiveTileDim,
           preferStreaming: effectivePreferStreaming,
+          embedXmpInPsd: compatPrefs.embedXmpProjectInPsd,
+          exportPsdNativeLayers: compatPrefs.exportPsdNativeLayers,
+          psdCompression: compatPrefs.psdCompression,
         });
         const check = await verifyExportedBlob(blob, format, targetDoc.width, targetDoc.height, targetDoc.dpi);
         if (!check.ok) {
@@ -3505,6 +3674,7 @@ export default function App() {
             window.setTimeout(() => setTiledExportProgress(null), 600);
           }
         } else {
+          const compatPrefs = getPsdCompatibilitySettingsFromPrefs(preferences);
           const exported = await exportDocumentAsBlob(activeDoc, req.format, {
             quality: req.quality,
             includeLayers: req.includeLayers,
@@ -3512,6 +3682,9 @@ export default function App() {
             separatePdfPages: req.separatePdfPages,
             maxTileDim: effectiveTileDim,
             preferStreaming: effectivePreferStreaming,
+            embedXmpInPsd: compatPrefs.embedXmpProjectInPsd,
+            exportPsdNativeLayers: compatPrefs.exportPsdNativeLayers,
+            psdCompression: compatPrefs.psdCompression,
           });
           const check = await verifyExportedBlob(exported.blob, req.format, activeDoc.width, activeDoc.height, activeDoc.dpi);
           if (!check.ok) {
@@ -5860,17 +6033,73 @@ export default function App() {
     setVisiblePanels((prev) => (prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id]));
   };
 
-  const applyWorkspacePreset = (preset: AppPreferences['general']['workspaceLayout']) => {
+  const applyWorkspacePreset = useCallback((preset: AppPreferences['general']['workspaceLayout']) => {
+    setMaxCanvasActive(false);
+    setDockCollapsed(false);
     if (preset === 'painting') setVisiblePanels(['navigator', 'color', 'swatches', 'brushes', 'layers']);
     else if (preset === 'typography') setVisiblePanels(['color', 'character', 'properties', 'layers', 'paths']);
-    else if (preset === 'retouching') setVisiblePanels(['navigator', 'properties', 'layers', 'history', 'channels']);
+    else if (preset === 'retouching') setVisiblePanels(['navigator', 'adjustments', 'properties', 'layers', 'history', 'channels']);
     else setVisiblePanels(['navigator', 'color', 'properties', 'layers', 'history', 'brushes']);
     setPreferences((p) => {
       const next = { ...p, general: { ...p.general, workspaceLayout: preset } };
       savePreferences(next);
       return next;
     });
-  };
+  }, []);
+
+  const handleToggleMaxCanvas = useCallback(() => {
+    if (!maxCanvasActive) {
+      preMaxCanvasRef.current = { dockCollapsed, visiblePanels: [...visiblePanels] };
+      setDockCollapsed(true);
+      setMaxCanvasActive(true);
+      notify('Maximum canvas workspace enabled');
+    } else {
+      const prev = preMaxCanvasRef.current;
+      if (prev) {
+        setDockCollapsed(prev.dockCollapsed);
+        setVisiblePanels(prev.visiblePanels);
+      } else {
+        setDockCollapsed(false);
+      }
+      preMaxCanvasRef.current = null;
+      setMaxCanvasActive(false);
+      notify('Restored panel layout');
+    }
+  }, [dockCollapsed, maxCanvasActive, notify, visiblePanels]);
+
+  const handleSaveCustomWorkspace = useCallback(() => {
+    try {
+      const payload = { dockWidth, dockCollapsed, visiblePanels, panelOrder };
+      localStorage.setItem('photoshop_d_saved_workspace_v1', JSON.stringify(payload));
+      notify('Workspace layout saved');
+    } catch {
+      notify('Could not save workspace layout', 'error');
+    }
+  }, [dockCollapsed, dockWidth, notify, panelOrder, visiblePanels]);
+
+  const handleRestoreCustomWorkspace = useCallback(() => {
+    try {
+      const raw = localStorage.getItem('photoshop_d_saved_workspace_v1');
+      if (!raw) {
+        notify('No saved custom workspace found');
+        return;
+      }
+      const parsed = JSON.parse(raw) as {
+        dockWidth?: number;
+        dockCollapsed?: boolean;
+        visiblePanels?: PanelId[];
+        panelOrder?: PanelId[];
+      };
+      if (typeof parsed.dockWidth === 'number') setDockWidth(Math.max(196, Math.min(440, parsed.dockWidth)));
+      if (typeof parsed.dockCollapsed === 'boolean') setDockCollapsed(parsed.dockCollapsed);
+      if (Array.isArray(parsed.visiblePanels)) setVisiblePanels(parsed.visiblePanels);
+      if (Array.isArray(parsed.panelOrder) && parsed.panelOrder.length > 0) setPanelOrder(parsed.panelOrder);
+      setMaxCanvasActive(false);
+      notify('Saved workspace layout restored');
+    } catch {
+      notify('Failed to restore workspace layout', 'error');
+    }
+  }, [notify]);
 
   const docIdKey = activeDoc?.id ?? '';
   const docNameKey = activeDoc?.name ?? '';
@@ -5909,7 +6138,7 @@ export default function App() {
                   label: `${r.name} (${r.width}×${r.height})`,
                   action: () => {
                     const loaded = deserializeNativeProject(r.serialized);
-                    setDocuments((prev) => [...prev, loaded]);
+                    setDocuments((prev) => (prev.some((d) => d.id === loaded.id) ? prev : [...prev, loaded]));
                     setActiveDocId(loaded.id);
                     setShowHome(false);
                   },
@@ -5937,6 +6166,38 @@ export default function App() {
         { label: 'Print / Export...', shortcut: 'Ctrl+P', action: () => setActiveModal({ type: 'export' }) },
         { divider: true, label: '' },
         { label: 'Document Properties...', action: () => setActiveModal({ type: 'doc-properties' }) },
+        {
+          label: 'PSD/PSB Compatibility Report...',
+          action: () => {
+            const cur = activeDocRef.current;
+            if (!cur) return;
+            const fonts = cur.layers
+              .filter((l) => l.type === 'text' && l.text?.fontFamily)
+              .map((l) => l.text!.fontFamily);
+            const fontCheck = detectInstalledFonts(fonts);
+            const counts = summarizeDocumentLayers(cur);
+            const compat: PsdCompatibilityReport = {
+              sourceFormat: (cur.psdCompatibility?.sourceFormat as PsdCompatibilityReport['sourceFormat']) || 'psd',
+              fileName: cur.name,
+              width: cur.width,
+              height: cur.height,
+              dpi: cur.dpi,
+              colorMode: cur.colorMode,
+              bitDepth: cur.bitDepth || 8,
+              iccProfileName: cur.colorProfile,
+              hasEmbeddedIcc: Boolean(cur.iccProfileBytesBase64),
+              ...counts,
+              alphaChannelCount: cur.alphaChannelNames?.length ?? 0,
+              guideCount: cur.guides.length,
+              missingFonts: fontCheck.missing,
+              installedFonts: fontCheck.installed,
+              unsupportedFeatures: cur.psdCompatibility?.unsupportedFeatures ?? [],
+              warnings: cur.psdCompatibility?.warnings ?? [],
+              usedLosslessXmp: false,
+            };
+            setActiveModal({ type: 'psd-report', warnings: compat.warnings, compatibility: compat });
+          },
+        },
         {
           label: 'Revert to Original',
           action: () => activeDocRef.current && activeDocRef.current.history.length > 0 && handleJumpHistory(0),
@@ -6222,7 +6483,7 @@ export default function App() {
             if (!cur) return;
             const dup: DocumentState = {
               ...cur,
-              id: `doc_${Date.now()}`,
+              id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
               name: `${cur.name} Copy`,
               layers: cloneLayers(cur.layers),
             };
@@ -6353,6 +6614,34 @@ export default function App() {
         { label: 'Bring Layer Forward', disabled: !layerNow, action: () => activeLayerRef.current && handleMoveLayerOrder(activeLayerRef.current.id, 'up') },
         { label: 'Send Layer Backward', disabled: !layerNow, action: () => activeLayerRef.current && handleMoveLayerOrder(activeLayerRef.current.id, 'down') },
         { label: 'Lock / Unlock Layer', disabled: !layerNow, action: () => activeLayerRef.current && updateLayer(activeLayerRef.current.id, (l) => ({ ...l, locked: !l.locked })) },
+      ],
+    },
+    {
+      id: 'type',
+      label: 'Type',
+      items: [
+        { label: 'Horizontal Type Tool', shortcut: 'T', action: () => setActiveTool('type-horizontal') },
+        { label: 'Vertical Type Tool', action: () => setActiveTool('type-vertical') },
+        { label: 'Type Mask Tool', action: () => setActiveTool('type-mask') },
+        { divider: true, label: '' },
+        { label: 'Character & Paragraph Panel', action: handleOpenCharacterPanel },
+        {
+          label: 'Warp Text...',
+          disabled: activeLayerTypeKey !== 'text',
+          action: handleOpenWarpText,
+        },
+        { divider: true, label: '' },
+        {
+          label: 'Rasterize Type Layer',
+          disabled: activeLayerTypeKey !== 'text',
+          action: () => {
+            const docNow = activeDocRef.current;
+            const layerNow = activeLayerRef.current;
+            if (!docNow || !layerNow || layerNow.type !== 'text') return;
+            const raster = rasterizeLayerToBuffer(layerNow, docNow.width, docNow.height, docNow.paths);
+            updateLayer(layerNow.id, (l) => ({ ...l, type: 'pixel', pixels: raster, transform: defaultTransform() }), 'Rasterize Type');
+          },
+        },
       ],
     },
     {
@@ -6583,7 +6872,13 @@ export default function App() {
       id: 'window',
       label: 'Window',
       items: [
-        ...(['layers', 'properties', 'info', 'history', 'brushes', 'swatches', 'color', 'navigator', 'character', 'actions', 'channels', 'paths'] as PanelId[]).map((pId) => ({
+        ...(
+          [
+            'layers', 'channels', 'paths', 'properties', 'adjustments',
+            'color', 'swatches', 'gradients', 'history', 'libraries',
+            'brushes', 'character', 'navigator', 'info', 'actions',
+          ] as PanelId[]
+        ).map((pId) => ({
           label: pId === 'info' ? 'Histogram & Info' : pId.charAt(0).toUpperCase() + pId.slice(1),
           checked: visiblePanels.includes(pId),
           action: () => togglePanel(pId),
@@ -6591,11 +6886,31 @@ export default function App() {
         { divider: true, label: '' },
         {
           label: 'Workspace Layout',
-          submenu: (['essentials', 'painting', 'typography', 'retouching'] as const).map((ws) => ({
-            label: ws.charAt(0).toUpperCase() + ws.slice(1),
-            checked: preferences.general.workspaceLayout === ws,
-            action: () => applyWorkspacePreset(ws),
-          })),
+          submenu: [
+            ...(['essentials', 'painting', 'typography', 'retouching'] as const).map((ws) => ({
+              label: ws.charAt(0).toUpperCase() + ws.slice(1),
+              checked: !maxCanvasActive && preferences.general.workspaceLayout === ws,
+              action: () => applyWorkspacePreset(ws),
+            })),
+            { divider: true, label: '' },
+            {
+              label: 'Maximize Canvas Workspace',
+              checked: maxCanvasActive,
+              action: handleToggleMaxCanvas,
+            },
+            {
+              label: 'Save Current Workspace',
+              action: handleSaveCustomWorkspace,
+            },
+            {
+              label: 'Restore Saved Workspace',
+              action: handleRestoreCustomWorkspace,
+            },
+          ],
+        },
+        {
+          label: dockCollapsed ? 'Expand Panels Sidebar' : 'Collapse Panels to Icon Rail',
+          action: () => setDockCollapsed((v) => !v),
         },
         { divider: true, label: '' },
         {
@@ -6608,16 +6923,63 @@ export default function App() {
         },
       ],
     },
+    {
+      id: 'help',
+      label: 'Help',
+      items: [
+        { label: 'Keyboard Shortcuts & Preferences...', shortcut: 'Ctrl+K', action: () => setActiveModal({ type: 'preferences' }) },
+        {
+          label: 'PSD/PSB Compatibility Report...',
+          action: () => {
+            const cur = activeDocRef.current;
+            if (!cur) {
+              setActiveModal({ type: 'psd-report', warnings: ['No active document.'] });
+              return;
+            }
+            const counts = summarizeDocumentLayers(cur);
+            setActiveModal({
+              type: 'psd-report',
+              warnings: cur.psdCompatibility?.warnings ?? [],
+              compatibility: {
+                sourceFormat: (cur.psdCompatibility?.sourceFormat as PsdCompatibilityReport['sourceFormat']) || 'psd',
+                fileName: cur.name,
+                width: cur.width,
+                height: cur.height,
+                dpi: cur.dpi || 72,
+                colorMode: cur.colorMode,
+                bitDepth: cur.bitDepth || 8,
+                iccProfileName: cur.colorProfile,
+                hasEmbeddedIcc: Boolean(cur.iccProfileBytesBase64),
+                ...counts,
+                alphaChannelCount: cur.alphaChannelNames?.length ?? 0,
+                guideCount: cur.guides.length,
+                missingFonts: cur.psdCompatibility?.missingFonts ?? [],
+                installedFonts: [],
+                unsupportedFeatures: cur.psdCompatibility?.unsupportedFeatures ?? [],
+                warnings: cur.psdCompatibility?.warnings ?? [],
+                usedLosslessXmp: false,
+              },
+            });
+          },
+        },
+        { label: 'Performance Monitor...', action: () => setActiveModal({ type: 'performance-monitor' }) },
+        { label: 'Photoshop Parity Matrix...', action: () => setActiveModal({ type: 'verification-matrix' }) },
+        { divider: true, label: '' },
+        { label: 'Maximize / Restore Canvas', action: handleToggleMaxCanvas },
+        { label: 'Reset Workspace to Essentials', action: () => applyWorkspacePreset('essentials') },
+      ],
+    },
   ];
   }, [
-    activeLayerHasPixelsKey, activeLayerIdKey, activeLayerTypeKey, applyProcessedBufferToActive,
+    activeLayerHasPixelsKey, activeLayerIdKey, activeLayerTypeKey, applyProcessedBufferToActive, applyWorkspacePreset,
     computeFitZoom, docColorModeKey, docHasLastSelKey, docHasSelBoundsKey, docHasSelKey,
-    docHistIdxKey, docHistLenKey, docIdKey, docNameKey, docSavedSelCount, docSoftProofKey,
+    docHistIdxKey, docHistLenKey, docIdKey, docNameKey, docSavedSelCount, docSoftProofKey, dockCollapsed,
     docsRef, getTargetBufferForProcessing, handleAddLayer, handleAddLayerMask, handleCopy, handleCut, handleDeleteLayer,
     handleDuplicateLayer, handleExportFormat, handleFlattenImage, handleJumpHistory, handleMergeDown,
-    handleMoveLayerOrder, handlePaste, handlePasteInPlace, handleRedo, handleRotateDocument, handleSaveNative, handleTriggerOpenFile, handleUndo,
-    hasClipboardKey, hasCopiedStyleKey, hasLastTransformKey, lastTransformDelta, notify, openLayerStylesModal,
-    preferences.general.screenFitMode, preferences.general.uiScale,
+    handleMoveLayerOrder, handleOpenCharacterPanel, handleOpenWarpText, handlePaste, handlePasteInPlace, handleRedo,
+    handleRestoreCustomWorkspace, handleRotateDocument, handleSaveCustomWorkspace, handleSaveNative, handleToggleMaxCanvas,
+    handleTriggerOpenFile, handleUndo, hasClipboardKey, hasCopiedStyleKey, hasLastTransformKey, lastTransformDelta,
+    maxCanvasActive, notify, openLayerStylesModal, preferences.general.screenFitMode, preferences.general.uiScale,
     preferences.general.workspaceLayout, preferences.guidesAndGrids, recentProjects, updateDocument, updateLayer, visiblePanels,
   ]);
 
@@ -6775,8 +7137,11 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    setDocuments(recoveryCandidates);
-                    setActiveDocId(recoveryCandidates[0].id);
+                    const deduped = dedupeDocumentsById(recoveryCandidates);
+                    if (deduped.length > 0) {
+                      setDocuments(deduped);
+                      setActiveDocId(deduped[0].id);
+                    }
                     setRecoveryCandidates([]);
                     setShowHome(false);
                     notify('Recovered autosaved project session');
@@ -6900,44 +7265,82 @@ export default function App() {
         }}
       />
 
-      {/* Document Tabs Bar */}
-      <div className="h-8 bg-[#181a1f] border-b border-[#2b2e36] px-2 flex items-center gap-1 overflow-x-auto shrink-0 select-none">
-        {documents.map((d) => (
-          <div
-            key={d.id}
-            onClick={() => setActiveDocId(d.id)}
-            className={`h-6 px-2.5 rounded-t flex items-center gap-2 text-[11px] cursor-pointer border-t border-x transition-colors ${
-              d.id === activeDoc.id
-                ? 'bg-[#22252c] border-[#323640] text-white font-medium'
-                : 'bg-[#15171b] border-transparent text-[#9ca3af] hover:text-white'
+      {/* Compact Document Tabs Bar + Smart Workspace Controls */}
+      <div className="h-[24px] bg-[#222222] border-b border-[#1c1c1c] px-1 flex items-center justify-between gap-1 shrink-0 select-none">
+        <div className="flex items-center gap-[2px] overflow-x-auto scrollbar-none min-w-0 flex-1 h-full pt-[2px]">
+          {documents.map((d) => (
+            <div
+              key={d.id}
+              onClick={() => setActiveDocId(d.id)}
+              className={`h-[21px] px-2 rounded-t-[2px] flex items-center gap-1.5 text-[10.5px] cursor-pointer border-t border-x transition-colors shrink-0 ${
+                d.id === activeDoc.id
+                  ? 'bg-[#323232] border-[#424242] text-white font-medium'
+                  : 'bg-[#1f1f1f] border-transparent text-[#9c9c9c] hover:text-white hover:bg-[#2a2a2a]'
+              }`}
+            >
+              <span className="truncate max-w-[150px]">
+                {d.name}{d.dirty ? ' *' : ''}
+              </span>
+              <span className="font-mono text-[9.5px] opacity-60 tabular-nums">{Math.round(d.zoom * 100)}%</span>
+              {documents.length > 1 && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    requestCloseDocument(d.id);
+                  }}
+                  className="hover:text-red-400"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              )}
+            </div>
+          ))}
+          <button
+            type="button"
+            onClick={() => setActiveModal({ type: 'new', tab: 'custom' })}
+            title="New Document"
+            className="h-[20px] w-[20px] rounded-[2px] flex items-center justify-center text-[#9c9c9c] hover:text-white hover:bg-[#323232] shrink-0"
+          >
+            <Plus className="w-3 h-3" />
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0 pr-0.5">
+          <select
+            aria-label="Workspace Layout"
+            value={maxCanvasActive ? 'max-canvas' : preferences.general.workspaceLayout}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === 'max-canvas') handleToggleMaxCanvas();
+              else if (v === 'save') handleSaveCustomWorkspace();
+              else if (v === 'restore') handleRestoreCustomWorkspace();
+              else applyWorkspacePreset(v as AppPreferences['general']['workspaceLayout']);
+            }}
+            className="hidden sm:block h-[18px] bg-[#2c2c2c] hover:bg-[#383838] border border-[#3f3f3f] rounded-[2px] px-1 text-[10px] text-[#dcdcdc] outline-none cursor-pointer"
+            title="Switch or Save Workspace Layout"
+          >
+            <option value="essentials">Essentials</option>
+            <option value="painting">Painting</option>
+            <option value="typography">Typography</option>
+            <option value="retouching">Retouching</option>
+            <option value="max-canvas">Max Canvas</option>
+            <option value="save">Save Layout...</option>
+            <option value="restore">Restore Saved</option>
+          </select>
+          <button
+            type="button"
+            onClick={handleToggleMaxCanvas}
+            title={maxCanvasActive ? 'Restore Previous Panel Layout' : 'Maximize Canvas Workspace'}
+            className={`h-[18px] px-1.5 rounded-[2px] text-[10px] border transition-colors whitespace-nowrap cursor-pointer ${
+              maxCanvasActive
+                ? 'bg-[#3875d7] border-[#4b85e0] text-white'
+                : 'bg-[#2c2c2c] hover:bg-[#383838] border-[#3f3f3f] text-[#dcdcdc]'
             }`}
           >
-            <span className="truncate max-w-[160px]">
-              {d.name}{d.dirty ? ' *' : ''}
-            </span>
-            <span className="font-mono text-[10px] opacity-60 tabular-nums">{Math.round(d.zoom * 100)}%</span>
-            {documents.length > 1 && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  requestCloseDocument(d.id);
-                }}
-                className="hover:text-red-400"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            )}
-          </div>
-        ))}
-        <button
-          type="button"
-          onClick={() => setActiveModal({ type: 'new', tab: 'custom' })}
-          title="New Document"
-          className="h-6 w-6 rounded flex items-center justify-center text-[#9ca3af] hover:text-white hover:bg-[#252830]"
-        >
-          <Plus className="w-3.5 h-3.5" />
-        </button>
+            {maxCanvasActive ? 'Restore' : 'Max'}
+          </button>
+        </div>
       </div>
 
       {/* Main Workspace Split */}
@@ -7034,6 +7437,13 @@ export default function App() {
           onChangeDockWidth={setDockWidth}
           viewportWidth={viewportSize.width}
           autoCollapseOnSmall={preferences.general.autoCollapseOnSmall ?? true}
+          dockCollapsedExternal={dockCollapsed}
+          onDockCollapsedChange={(c) => {
+            setDockCollapsed(c);
+            if (!c && maxCanvasActive) setMaxCanvasActive(false);
+          }}
+          maxCanvasActive={maxCanvasActive}
+          onToggleMaxCanvas={handleToggleMaxCanvas}
           visiblePanels={visiblePanels}
           panelOrder={panelOrder}
           onReorderPanels={setPanelOrder}
@@ -7207,23 +7617,23 @@ export default function App() {
         />
       </div>
 
-      {/* Bottom Status Bar */}
-      <footer className="h-7 bg-[#1b1d22] border-t border-[#2b2e36] px-2 sm:px-3 flex items-center justify-between gap-2 text-[10.5px] sm:text-[11px] text-[#9ca3af] shrink-0 select-none overflow-x-auto scrollbar-none">
-        <div className="flex items-center gap-2 sm:gap-4 shrink-0">
-          <div className="flex items-center gap-1">
+      {/* Compact Bottom Status Bar */}
+      <footer className="h-[22px] bg-[#262626] border-t border-[#1c1c1c] px-1.5 sm:px-2 flex items-center justify-between gap-1.5 text-[10px] text-[#a8a8a8] shrink-0 select-none overflow-x-auto scrollbar-none">
+        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={() => updateDocument((d) => ({ ...d, zoom: Math.max(computeDynamicMinZoom(d.width, d.height), d.zoom * 0.8) }))}
               className="hover:text-white"
             >
-              <ZoomOut className="w-3.5 h-3.5" />
+              <ZoomOut className="w-3 h-3" />
             </button>
-            <span className="font-mono tabular-nums text-[#e5e7eb] w-14 text-center">{formatZoomPct(activeDoc.zoom)}</span>
+            <span className="font-mono tabular-nums text-[#e5e7eb] w-12 text-center">{formatZoomPct(activeDoc.zoom)}</span>
             <button type="button" onClick={() => updateDocument((d) => ({ ...d, zoom: Math.min(MAX_ZOOM, d.zoom * 1.25) }))} className="hover:text-white">
-              <ZoomIn className="w-3.5 h-3.5" />
+              <ZoomIn className="w-3 h-3" />
             </button>
-            <button type="button" onClick={() => updateDocument((d) => ({ ...d, zoom: computeFitZoom(d.width, d.height, 'contain'), panX: 0, panY: 0, rotation: 0 }))} title="Fit Page to Screen (Ctrl+0)" className="hover:text-white ml-1">
-              <Maximize2 className="w-3 h-3" />
+            <button type="button" onClick={() => updateDocument((d) => ({ ...d, zoom: computeFitZoom(d.width, d.height, 'contain'), panX: 0, panY: 0, rotation: 0 }))} title="Fit Page to Screen (Ctrl+0)" className="hover:text-white ml-0.5">
+              <Maximize2 className="w-2.5 h-2.5" />
             </button>
           </div>
           <button
@@ -7244,12 +7654,12 @@ export default function App() {
           </button>
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-4 font-mono tabular-nums shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2.5 font-mono tabular-nums shrink-0">
           <button
             type="button"
             onClick={() => setActiveModal({ type: 'preferences' })}
             title="Screen Fit & Laptop/PC Scale Settings (Ctrl+K)"
-            className="px-1.5 py-0.5 rounded bg-[#252830] hover:bg-[#323642] border border-[#323640] text-[10px] text-[#cbd5e1] hover:text-white whitespace-nowrap"
+            className="px-1 py-[1px] rounded-[2px] bg-[#303030] hover:bg-[#3c3c3c] border border-[#3e3e3e] text-[9.5px] text-[#dcdcdc] hover:text-white whitespace-nowrap"
           >
             Fit: {(preferences.general.screenFitMode ?? 'auto') === 'auto' ? `Auto ${Math.round(effectiveUiScale * 100)}%` : `${Math.round(effectiveUiScale * 100)}%`}
           </button>
@@ -7277,7 +7687,7 @@ export default function App() {
                   });
                   notify(`Performance preset: ${getPerformanceModeSpec(nextMode).shortLabel}`);
                 }}
-                className="bg-[#252830] hover:bg-[#323642] border border-[#323640] rounded px-1.5 py-0.5 text-[10px] text-[#cbd5e1] cursor-pointer outline-none"
+                className="bg-[#303030] hover:bg-[#3c3c3c] border border-[#3e3e3e] rounded-[2px] px-1 py-[1px] text-[9.5px] text-[#dcdcdc] cursor-pointer outline-none"
               >
                 <option value="low-end">Mode A: Lightweight</option>
                 <option value="balanced">Mode B: Balanced</option>
@@ -7293,10 +7703,10 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveModal({ type: 'performance-monitor' })}
                 title="Open Performance Monitor & Background Task Manager"
-                className={`px-1.5 py-0.5 rounded border text-[10px] whitespace-nowrap cursor-pointer ${
+                className={`px-1 py-[1px] rounded-[2px] border text-[9.5px] whitespace-nowrap cursor-pointer ${
                   topTask
                     ? 'bg-sky-950/60 border-sky-700/70 text-sky-200'
-                    : 'bg-[#252830] hover:bg-[#323642] border-[#323640] text-[#cbd5e1]'
+                    : 'bg-[#303030] hover:bg-[#3c3c3c] border-[#3e3e3e] text-[#dcdcdc]'
                 }`}
               >
                 {topTask ? `Tasks: ${running.length} (${topTask.progress}%)` : 'Tasks & Perf'}
@@ -7307,7 +7717,7 @@ export default function App() {
             type="button"
             onClick={() => setActiveModal({ type: 'cloud-storage' })}
             title="Open Cloud Projects & Storage"
-            className={`px-1.5 py-0.5 rounded border text-[10px] whitespace-nowrap cursor-pointer ${
+            className={`px-1 py-[1px] rounded-[2px] border text-[9.5px] whitespace-nowrap cursor-pointer ${
               cloudConn.state === 'connected'
                 ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-300'
                 : 'bg-amber-950/40 border-amber-700/50 text-amber-300'
@@ -7316,7 +7726,7 @@ export default function App() {
             Cloud: {cloudConn.state === 'connected' ? `Live${cloudConn.rttMs ? ` ${cloudConn.rttMs}ms` : ''}` : 'Offline'}
             {cloudConn.pendingCount > 0 ? ` (${cloudConn.pendingCount})` : ''}
           </button>
-          <span className="hidden lg:inline whitespace-nowrap">{activeDoc.dirty ? 'Modified · Autosave active' : 'Saved'}</span>
+          <span className="hidden lg:inline whitespace-nowrap">{activeDoc.dirty ? 'Modified · Autosave' : 'Saved'}</span>
         </div>
       </footer>
         </>
@@ -8333,32 +8743,178 @@ export default function App() {
 
       {activeModal?.type === 'psd-report' && (
         <DraggableModalShell>
-          {({ windowRef, dragging, resetPosition, headerProps }) => (
-            <div ref={windowRef} className="bg-[#1c1e24] border border-[#323640] rounded-lg overflow-hidden w-full max-w-lg text-[12px] shadow-2xl">
-              <div
-                {...headerProps}
-                className={`px-4 py-2.5 bg-[#22252c] border-b border-[#2f333d] flex items-center justify-between select-none ${
-                  dragging ? 'cursor-grabbing' : 'cursor-grab'
-                }`}
-              >
-                <h3 className="font-semibold text-[13px] text-amber-300">PSD Import Compatibility Report</h3>
-                <div className="flex items-center gap-1.5">
-                  <DragGripIndicator onReset={resetPosition} />
-                  <button type="button" onClick={() => setActiveModal(null)} className="text-[#9ca3af] hover:text-white"><X className="w-4 h-4" /></button>
+          {({ windowRef, dragging, resetPosition, headerProps }) => {
+            const compat = activeModal.compatibility;
+            return (
+              <div ref={windowRef} className="bg-[#1c1e24] border border-[#323640] rounded-lg overflow-hidden w-full max-w-2xl text-[12px] shadow-2xl">
+                <div
+                  {...headerProps}
+                  className={`px-4 py-2.5 bg-[#22252c] border-b border-[#2f333d] flex items-center justify-between select-none ${
+                    dragging ? 'cursor-grabbing' : 'cursor-grab'
+                  }`}
+                >
+                  <h3 className="font-semibold text-[13px] text-amber-300">
+                    Photoshop Compatibility Report {compat ? `— ${compat.sourceFormat.toUpperCase()}` : ''}
+                  </h3>
+                  <div className="flex items-center gap-1.5">
+                    <DragGripIndicator onReset={resetPosition} />
+                    <button type="button" onClick={() => setActiveModal(null)} className="text-[#9ca3af] hover:text-white"><X className="w-4 h-4" /></button>
+                  </div>
+                </div>
+                <div className="p-4 space-y-3 max-h-[75vh] overflow-y-auto">
+                  {compat && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                      <div className="bg-[#15171c] border border-[#2a2e38] rounded p-2">
+                        <div className="text-[#9ca3af]">Canvas</div>
+                        <div className="font-mono text-white">{compat.width}×{compat.height}</div>
+                        <div className="text-[#6b7280]">{compat.dpi} DPI · {compat.bitDepth}-bit</div>
+                      </div>
+                      <div className="bg-[#15171c] border border-[#2a2e38] rounded p-2">
+                        <div className="text-[#9ca3af]">Color &amp; ICC</div>
+                        <div className="text-white truncate">{compat.colorMode}</div>
+                        <div className="text-[#6b7280] truncate" title={compat.iccProfileName}>{compat.iccProfileName}</div>
+                      </div>
+                      <div className="bg-[#15171c] border border-[#2a2e38] rounded p-2">
+                        <div className="text-[#9ca3af]">Editable Structure</div>
+                        <div className="font-mono text-white">{compat.layerCount} layers · {compat.groupCount} groups</div>
+                        <div className="text-[#6b7280]">{compat.textLayerCount} text · {compat.adjustmentLayerCount} adj · {compat.smartObjectCount} SO</div>
+                      </div>
+                      <div className="bg-[#15171c] border border-[#2a2e38] rounded p-2">
+                        <div className="text-[#9ca3af]">Masks &amp; Effects</div>
+                        <div className="font-mono text-white">{compat.maskedLayerCount} masks · {compat.styledLayerCount} fx</div>
+                        <div className="text-[#6b7280]">{compat.guideCount} guides · {compat.alphaChannelCount} alpha</div>
+                      </div>
+                    </div>
+                  )}
+
+                  {compat?.compositeMetrics && (
+                    <div className="bg-[#15171c] border border-[#2a2e38] rounded p-2.5 flex items-center justify-between text-[11px]">
+                      <span className="text-[#9ca3af]">Composite Fidelity vs Photoshop Source</span>
+                      <span className="font-mono text-emerald-300">
+                        {compat.compositeMetrics.withinTolerancePct}% match · RMSE {compat.compositeMetrics.rmse} · PSNR{' '}
+                        {Number.isFinite(compat.compositeMetrics.psnrDb) ? `${compat.compositeMetrics.psnrDb} dB` : '∞ (Exact)'}
+                      </span>
+                    </div>
+                  )}
+
+                  {compat && compat.missingFonts.length > 0 && (
+                    <div className="bg-amber-950/30 border border-amber-700/50 rounded p-2.5 space-y-1">
+                      <div className="font-semibold text-amber-300 text-[11.5px]">Missing Fonts (Preserved Without Silent Replacement)</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {compat.missingFonts.map((f) => (
+                          <span key={f} className="px-2 py-0.5 rounded bg-[#15171c] border border-amber-700/40 font-mono text-[11px] text-amber-100">
+                            {f}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {compat && compat.unsupportedFeatures.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="font-semibold text-[#e5e7eb] text-[11.5px]">Preserved / Mapped Photoshop Features</div>
+                      <div className="border border-[#2a2e38] rounded overflow-hidden">
+                        <table className="w-full text-left text-[11px]">
+                          <thead className="bg-[#15171c] text-[#9ca3af]">
+                            <tr>
+                              <th className="px-2.5 py-1.5 font-medium">Layer</th>
+                              <th className="px-2.5 py-1.5 font-medium">Feature</th>
+                              <th className="px-2.5 py-1.5 font-medium">Preservation</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#252830]">
+                            {compat.unsupportedFeatures.map((u, idx) => (
+                              <tr key={`${u.layerName}_${idx}`} className="text-[#d1d5db]">
+                                <td className="px-2.5 py-1.5 font-medium whitespace-nowrap">{u.layerName}</td>
+                                <td className="px-2.5 py-1.5 text-amber-200">{u.feature}</td>
+                                <td className="px-2.5 py-1.5 text-[#9ca3af]">{u.preservation}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {activeModal.warnings.length > 0 ? (
+                    <div className="space-y-1">
+                      <div className="font-semibold text-[#e5e7eb] text-[11.5px]">Notes &amp; Warnings</div>
+                      <ul className="list-disc pl-5 space-y-1 max-h-36 overflow-y-auto text-[#d1d5db]">
+                        {activeModal.warnings.map((w, i) => <li key={i}>{w}</li>)}
+                      </ul>
+                    </div>
+                  ) : (
+                    <p className="text-emerald-300 text-[11.5px]">No compatibility mismatches detected for this document.</p>
+                  )}
+
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal({ type: 'preferences' })}
+                      className="px-3 py-1.5 rounded bg-[#272a33] hover:bg-[#323642] text-[#e5e7eb]"
+                    >
+                      Compatibility Settings
+                    </button>
+                    <button type="button" onClick={() => setActiveModal(null)} className="px-4 py-1.5 rounded bg-[#2563eb] text-white">
+                      Acknowledge
+                    </button>
+                  </div>
                 </div>
               </div>
-              <div className="p-4 space-y-3">
-                <p className="text-[#9ca3af]">The PSD file was imported with layered structure intact. The following Photoshop-specific features could not be mapped natively:</p>
-                <ul className="list-disc pl-5 space-y-1 max-h-52 overflow-y-auto text-[#e5e7eb]">
-                  {activeModal.warnings.map((w, i) => <li key={i}>{w}</li>)}
-                </ul>
-                <div className="flex justify-end">
-                  <button type="button" onClick={() => setActiveModal(null)} className="px-4 py-1.5 rounded bg-[#2563eb] text-white">Acknowledge</button>
-                </div>
+            );
+          }}
+        </DraggableModalShell>
+      )}
+      {pendingOverwritePrompt && (
+        <div className="fixed inset-0 z-[1250] bg-black/60 flex items-center justify-center p-4">
+          <div
+            role="dialog"
+            aria-label="Confirm Overwrite Original File"
+            className="bg-[#1c1e24] border border-[#3a3f4b] rounded-lg shadow-2xl w-full max-w-md p-5 text-[12.5px] text-[#e5e7eb] space-y-4"
+          >
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="font-semibold text-[14px] text-white">
+                  Replace original file &ldquo;{pendingOverwritePrompt.fileName}&rdquo;?
+                </h3>
+                <p className="text-[#9ca3af] text-[11.5px]">
+                  This will atomically write and validate the updated {pendingOverwritePrompt.format.toUpperCase()} document over the original file. A recovery backup is kept if enabled.
+                </p>
               </div>
             </div>
-          )}
-        </DraggableModalShell>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingOverwritePrompt(null)}
+                className="px-3 py-1.5 rounded bg-[#272a33] hover:bg-[#323642] text-[#e5e7eb] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingOverwritePrompt(null);
+                  setActiveModal({ type: 'save-as', asCopy: false });
+                }}
+                className="px-3 py-1.5 rounded bg-[#272a33] hover:bg-[#323642] text-[#e5e7eb] cursor-pointer"
+              >
+                Save As...
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingOverwritePrompt(null);
+                  skipOverwriteConfirmOnceRef.current = true;
+                  void handleSaveNative();
+                }}
+                className="px-3.5 py-1.5 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-medium cursor-pointer"
+              >
+                Replace Original
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {confirmCloseDocId && (() => {
         const closingDoc = documents.find((d) => d.id === confirmCloseDocId);

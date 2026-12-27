@@ -567,37 +567,37 @@ const ToolOptionsBarInner: React.FC<ToolOptionsBarProps> = ({
 
   return (
     <div
-      className={`h-9 px-2 sm:px-2.5 flex items-center justify-between gap-2 text-[11.5px] sm:text-[12px] shrink-0 overflow-x-auto scrollbar-none select-none border-b min-w-0 ${
+      className={`h-[28px] px-1.5 sm:px-2 flex items-center justify-between gap-1.5 text-[10.5px] sm:text-[11px] shrink-0 overflow-x-auto scrollbar-none select-none border-b min-w-0 ${
         isMoveBar
-          ? 'bg-[#4a4a4a] border-[#262626] text-[#e5e5e5]'
-          : 'bg-[#202227] border-[#2b2e36] text-[#d1d5db]'
+          ? 'bg-[#353535] border-[#222222] text-[#e5e5e5]'
+          : 'bg-[#2f2f2f] border-[#222222] text-[#d8d8d8]'
       }`}
     >
-      <div className="flex items-center gap-2 min-w-0">
+      <div className="flex items-center gap-1.5 min-w-0">
         {isMoveBar ? (
-          <div className="flex items-center gap-1.5 pr-2 border-r border-[#333333] shrink-0">
+          <div className="flex items-center gap-1 pr-1.5 border-r border-[#464646] shrink-0">
             {/* Subtle vertical dotted grip */}
-            <div className="flex flex-col gap-[2px] opacity-40 mr-0.5">
-              {Array.from({ length: 6 }).map((_, i) => (
-                <span key={i} className="w-[2px] h-[1px] bg-[#1e1e1e] border-b border-[#7a7a7a]" />
+            <div className="flex flex-col gap-[1.5px] opacity-40 mr-0.5">
+              {Array.from({ length: 5 }).map((_, i) => (
+                <span key={i} className="w-[2px] h-[1px] bg-[#1a1a1a] border-b border-[#7a7a7a]" />
               ))}
             </div>
             {/* Authentic Photoshop 4-way Move icon + dropdown chevron */}
             <button
               type="button"
               title="Move Tool (V)"
-              className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-[#3d3d3d] text-[#eaeaea]"
+              className="flex items-center gap-0.5 px-0.5 py-0.5 rounded-[2px] hover:bg-[#444444] text-[#eaeaea]"
             >
-              <svg viewBox="0 0 20 20" className="w-[16px] h-[16px]" fill="currentColor">
+              <svg viewBox="0 0 20 20" className="w-[14px] h-[14px]" fill="currentColor">
                 <path d="M10 1.8l2.7 3.1h-1.8v4.2h4.2V7.3l3.1 2.7-3.1 2.7v-1.8h-4.2v4.2h1.8L10 18.2l-2.7-3.1h1.8v-4.2H4.9v1.8L1.8 10l3.1-2.7v1.8h4.2V4.9H7.3L10 1.8z" />
               </svg>
-              <svg viewBox="0 0 10 10" className="w-[8px] h-[8px] opacity-75" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+              <svg viewBox="0 0 10 10" className="w-[7px] h-[7px] opacity-75" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M2 3.5L5 6.5L8 3.5" />
               </svg>
             </button>
           </div>
         ) : (
-          <span className="font-semibold text-white whitespace-nowrap pr-2 border-r border-[#323640]">
+          <span className="font-semibold text-[#f0f0f0] text-[10.5px] whitespace-nowrap pr-1.5 border-r border-[#464646]">
             {def.label}
           </span>
         )}

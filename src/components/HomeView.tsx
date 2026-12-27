@@ -174,13 +174,26 @@ export const HomeView: React.FC<HomeViewProps> = ({
   }, [normalizedQuery]);
 
   const filteredRecent = useMemo(() => {
-    if (!normalizedQuery) return recentProjects;
-    return recentProjects.filter((r) => r.name.toLowerCase().includes(normalizedQuery));
-  }, [normalizedQuery, recentProjects]);
+    const openIds = new Set(documents.map((d) => d.id));
+    const seen = new Set<string>();
+    const unique = recentProjects.filter((r) => {
+      if (openIds.has(r.id) || seen.has(r.id)) return false;
+      seen.add(r.id);
+      return true;
+    });
+    if (!normalizedQuery) return unique;
+    return unique.filter((r) => r.name.toLowerCase().includes(normalizedQuery));
+  }, [documents, normalizedQuery, recentProjects]);
 
   const filteredOpenDocs = useMemo(() => {
-    if (!normalizedQuery) return documents;
-    return documents.filter((d) => d.name.toLowerCase().includes(normalizedQuery));
+    const seen = new Set<string>();
+    const unique = documents.filter((d) => {
+      if (seen.has(d.id)) return false;
+      seen.add(d.id);
+      return true;
+    });
+    if (!normalizedQuery) return unique;
+    return unique.filter((d) => d.name.toLowerCase().includes(normalizedQuery));
   }, [documents, normalizedQuery]);
 
   const learnTutorials = [
@@ -751,7 +764,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                     {filteredOpenDocs.map((d) => (
                       <button
-                        key={d.id}
+                        key={`open_${d.id}`}
                         type="button"
                         onClick={() => onEnterWorkspace(d.id)}
                         className={`text-left p-3 rounded-md border transition-colors bg-[#2d2d30] hover:bg-[#35363a] ${
@@ -769,7 +782,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     ))}
                     {filteredRecent.slice(0, Math.max(0, 4 - filteredOpenDocs.length)).map((rec) => (
                       <button
-                        key={rec.id}
+                        key={`recent_${rec.id}`}
                         type="button"
                         onClick={() => onOpenRecent(rec)}
                         className="text-left p-3 rounded-md border border-[#3e3e44] bg-[#2d2d30] hover:bg-[#35363a] transition-colors"
@@ -861,7 +874,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                   {filteredOpenDocs.map((d) => (
                     <button
-                      key={d.id}
+                      key={`open_${d.id}`}
                       type="button"
                       onClick={() => onEnterWorkspace(d.id)}
                       className="text-left p-4 rounded-md bg-[#2d2d30] border border-[#3e3e44] hover:border-[#3b82f6] transition-colors"
@@ -874,7 +887,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   ))}
                   {filteredRecent.map((rec) => (
                     <button
-                      key={rec.id}
+                      key={`recent_${rec.id}`}
                       type="button"
                       onClick={() => onOpenRecent(rec)}
                       className="text-left p-4 rounded-md bg-[#2d2d30] border border-[#3e3e44] hover:border-[#3b82f6] transition-colors"
