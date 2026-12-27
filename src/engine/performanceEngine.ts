@@ -597,6 +597,7 @@ class PerformanceTelemetryStore {
       }
     }
     this.lastFrameTs = now;
+    antiFreezeWatchdog.recordRenderDuration(safeMs);
   }
 
   recordCacheStats(layerCount: number, byteCount: number) {
@@ -648,6 +649,30 @@ class PerformanceTelemetryStore {
     return () => {
       _cleanupHooks.delete(fn);
     };
+  }
+
+  registerLowPriorityCleanupHook(fn: () => number): () => void {
+    _lowPriorityCleanupHooks.add(fn);
+    return () => {
+      _lowPriorityCleanupHooks.delete(fn);
+    };
+  }
+
+  /**
+   * Trims only low-priority / stale caches (hidden layers, old previews) without
+   * clearing the active visible layer or discarding any user edits.
+   */
+  releaseLowPriorityMemory(): { freedBytes: number } {
+    let freedBytes = 0;
+    for (const hook of _lowPriorityCleanupHooks) {
+      try {
+        freedBytes += hook();
+      } catch {
+        // ignore hook failure
+      }
+    }
+    if (freedBytes > 0) this.emit();
+    return { freedBytes };
   }
 
   releaseUnusedMemory(): { freedBytes: number } {
@@ -948,4 +973,187 @@ export function getLargeFormatEngineStatus(
     diskCachedMb: Number((diskStats.diskBytes / (1024 * 1024)).toFixed(1)),
     exportEngine: 'Streaming',
   };
+}
+
+export interface FrameworkCanvasCapabilities {
+  coordinatePrecision: '64-bit IEEE-754 Float64';
+  gpuCompositedTransform: boolean;
+  gpuBackendLabel: string;
+  measuredRefreshHz: number;
+  frameBudgetMs: number;
+  tiledViewportRendering: boolean;
+  adaptiveFrameSlicing: boolean;
+  ramBudgetMb: number;
+}
+
+export function getFrameworkCanvasCapabilities(
+  prefs?: AppPreferences
+): FrameworkCanvasCapabilities {
+  const hw = detectHardwareCapabilities();
+  const profile = resolveEffectiveProfile(prefs);
+  const budget = getProfileBudget(profile, prefs);
+  const gpuPrefEnabled = prefs?.performance?.gpuAcceleration !== false;
+  const gpuBackendLabel = !gpuPrefEnabled
+    ? 'CPU 2D Canvas'
+    : hw.webgpuActive || hw.webgpuSupported
+      ? `WebGPU / WebGL${hw.webglVersion || 2}`
+      : hw.webglVersion === 2
+        ? hw.isSoftwareGpu
+          ? 'WebGL2 (Software)'
+          : 'WebGL2 GPU'
+        : hw.webglVersion === 1
+          ? 'WebGL1 GPU'
+          : 'CPU 2D Canvas';
+
+  return {
+    coordinatePrecision: '64-bit IEEE-754 Float64',
+    gpuCompositedTransform: true,
+    gpuBackendLabel,
+    measuredRefreshHz: displaySyncMonitor.getMeasuredRefreshHz(),
+    frameBudgetMs: displaySyncMonitor.getFrameBudgetMs(),
+    tiledViewportRendering: prefs?.performance?.enableTiledRendering !== false,
+    adaptiveFrameSlicing: true,
+    ramBudgetMb: budget.maxMemoryMb,
+  };
+}
+
+// Low-priority cache cleanup registry (evicts hidden/unused caches before touching active layers)
+const _lowPriorityCleanupHooks = new Set<() => number>();
+
+export interface PerformanceModeSpec {
+  id: 'low-end' | 'balanced' | 'high-quality';
+  label: string;
+  shortLabel: string;
+  description: string;
+  useFastLivePreview: boolean;
+  livePreviewScale: number;
+  maxCachedLayers: number;
+  maxCacheBytesMb: number;
+}
+
+const PERFORMANCE_MODE_SPECS: Record<PerformanceModeSpec['id'], PerformanceModeSpec> = {
+  'low-end': {
+    id: 'low-end',
+    label: 'Mode A — Lightweight Mode',
+    shortLabel: 'Lightweight',
+    description: 'Fastest live preview, lower RAM footprint, aggressive background cache trimming.',
+    useFastLivePreview: true,
+    livePreviewScale: 0.5,
+    maxCachedLayers: 12,
+    maxCacheBytesMb: 64,
+  },
+  balanced: {
+    id: 'balanced',
+    label: 'Mode B — Balanced Mode',
+    shortLabel: 'Balanced',
+    description: 'Recommended for 8 GB systems: responsive live preview with crisp progressive refinement.',
+    useFastLivePreview: true,
+    livePreviewScale: 0.75,
+    maxCachedLayers: 24,
+    maxCacheBytesMb: 128,
+  },
+  'high-quality': {
+    id: 'high-quality',
+    label: 'Mode C — Professional Quality Mode',
+    shortLabel: 'Pro Quality',
+    description: 'Maximum preview fidelity, GPU acceleration, and larger layer/tile cache budgets.',
+    useFastLivePreview: false,
+    livePreviewScale: 1.0,
+    maxCachedLayers: 48,
+    maxCacheBytesMb: 256,
+  },
+};
+
+export function getPerformanceModeSpec(
+  mode: AppPreferences['performance']['performanceMode'] | undefined
+): PerformanceModeSpec {
+  if (mode === 'low-end' || mode === '2gb' || mode === '4gb') return PERFORMANCE_MODE_SPECS['low-end'];
+  if (mode === 'high-quality' || mode === '12gb' || mode === '16gb') return PERFORMANCE_MODE_SPECS['high-quality'];
+  return PERFORMANCE_MODE_SPECS.balanced;
+}
+
+export interface AntiFreezeStats {
+  longTaskCount: number;
+  stallCount: number;
+  lastStallMs: number;
+  autoCleanups: number;
+  status: 'smooth' | 'adapting' | 'pressure';
+}
+
+/**
+ * Lightweight anti-freeze watchdog that observes browser long tasks and render frame spikes.
+ * On sustained stalls or pressure it automatically trims low-priority caches — never discards user edits.
+ */
+class AntiFreezeWatchdog {
+  private longTaskCount = 0;
+  private stallCount = 0;
+  private lastStallMs = 0;
+  private autoCleanups = 0;
+  private lastCleanupTs = 0;
+  private observer: PerformanceObserver | null = null;
+  private started = false;
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    if (typeof PerformanceObserver === 'undefined') return;
+    try {
+      this.observer = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          if (entry.duration >= 50) {
+            this.longTaskCount++;
+            this.lastStallMs = Math.max(this.lastStallMs, Math.round(entry.duration));
+            if (entry.duration >= 120) {
+              this.maybeTrimLowPriorityCaches();
+            }
+          }
+        }
+      });
+      this.observer.observe({ type: 'longtask', buffered: false });
+    } catch {
+      // Browser does not support longtask observer
+      this.observer = null;
+    }
+  }
+
+  recordRenderDuration(ms: number): void {
+    const budgetMs = displaySyncMonitor.getFrameBudgetMs();
+    if (ms > Math.max(40, budgetMs * 2.5)) {
+      this.stallCount++;
+      this.lastStallMs = Math.round(ms);
+      if (this.stallCount % 3 === 0) {
+        this.maybeTrimLowPriorityCaches();
+      }
+    }
+  }
+
+  private maybeTrimLowPriorityCaches(): void {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - this.lastCleanupTs < 3000) return;
+    this.lastCleanupTs = now;
+    const { freedBytes } = perfMetrics.releaseLowPriorityMemory();
+    if (freedBytes > 0) this.autoCleanups++;
+  }
+
+  getStats(): AntiFreezeStats {
+    const snap = perfMetrics.getSnapshot();
+    const status: AntiFreezeStats['status'] =
+      snap.memoryPressurePct >= 85
+        ? 'pressure'
+        : this.stallCount >= 3 || this.longTaskCount >= 5
+          ? 'adapting'
+          : 'smooth';
+    return {
+      longTaskCount: this.longTaskCount,
+      stallCount: this.stallCount,
+      lastStallMs: this.lastStallMs,
+      autoCleanups: this.autoCleanups,
+      status,
+    };
+  }
+}
+
+export const antiFreezeWatchdog = new AntiFreezeWatchdog();
+if (typeof window !== 'undefined') {
+  antiFreezeWatchdog.start();
 }

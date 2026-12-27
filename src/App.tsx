@@ -19,6 +19,7 @@ import {
   SelectionMask,
   TextData,
   ToolId,
+  VectorPath,
 } from './engine/types';
 import { clearAllMemoryPools } from './engine/memoryPool';
 import {
@@ -365,6 +366,7 @@ export default function App() {
     frameShape: 'rectangle',
     artHistoryStyle: 'tight-short',
     artHistoryArea: 48,
+    penMode: 'path',
   }));
 
   const [defaultTextStyle, setDefaultTextStyle] = useState<TextData>({
@@ -417,6 +419,10 @@ export default function App() {
   const [splitView, setSplitView] = useState(false);
   const [beforeAfter, setBeforeAfter] = useState(false);
   const [clipboardBuffer, setClipboardBuffer] = useState<ClipboardPayload | null>(null);
+  const pathClipboardRef = useRef<{
+    path: VectorPath;
+    stroke?: { color: string; size: number; hardness: number };
+  } | null>(null);
   const [recentProjects, setRecentProjects] = useState<RecentProjectRecord[]>([]);
   const [recoveryCandidates, setRecoveryCandidates] = useState<DocumentState[]>([]);
   const [licenseValid, setLicenseValid] = useState<boolean>(() => {
@@ -1451,17 +1457,120 @@ export default function App() {
   );
 
   const handlePathCommand = useCallback(
-    (cmd: 'make-selection' | 'fill-path' | 'stroke-path' | 'close-path' | 'new-path') => {
+    (
+      cmd:
+        | 'make-selection'
+        | 'fill-path'
+        | 'stroke-path'
+        | 'close-path'
+        | 'new-path'
+        | 'create-vector-mask'
+        | 'delete-path'
+        | 'define-custom-shape'
+        | 'clipping-path'
+        | 'free-transform-points'
+        | 'copy-path'
+        | 'copy-complete-stroke'
+        | 'paste-path'
+        | 'paste-complete-stroke'
+    ) => {
       if (!activeDoc) return;
       if (cmd === 'new-path') {
-        const newPath = {
+        const newPath: VectorPath = {
           id: `path_${Date.now()}`,
           name: `Path ${activeDoc.paths.length + 1}`,
           points: [],
           closed: false,
-          isWorkPath: true,
         };
         updateDocument((d) => ({ ...d, paths: [...d.paths, newPath], activePathId: newPath.id }), 'New Path');
+        return;
+      }
+
+      const traceBezierPath = (ctx: CanvasRenderingContext2D, targetPath: VectorPath) => {
+        ctx.beginPath();
+        ctx.moveTo(targetPath.points[0].x, targetPath.points[0].y);
+        for (let i = 1; i < targetPath.points.length; i++) {
+          const prev = targetPath.points[i - 1];
+          const curr = targetPath.points[i];
+          ctx.bezierCurveTo(prev.outX, prev.outY, curr.inX, curr.inY, curr.x, curr.y);
+        }
+        if (targetPath.closed && targetPath.points.length > 2) {
+          const last = targetPath.points[targetPath.points.length - 1];
+          const first = targetPath.points[0];
+          ctx.bezierCurveTo(last.outX, last.outY, first.inX, first.inY, first.x, first.y);
+          ctx.closePath();
+        }
+      };
+
+      const renderStrokeOnEditableLayer = (targetPath: VectorPath, strokeColor: string, strokeWidth: number, label: string) => {
+        const target =
+          activeLayer && !activeLayer.locked && activeLayer.pixels
+            ? {
+                layerId: activeLayer.id,
+                buffer: clonePixelBuffer(activeLayer.pixels),
+                isMask: false,
+                offsetX: activeLayer.transform.x,
+                offsetY: activeLayer.transform.y,
+              }
+            : handleEnsureEditableLayer('paint');
+        if (!target) return;
+        const c = document.createElement('canvas');
+        c.width = target.buffer.width;
+        c.height = target.buffer.height;
+        const ctx = c.getContext('2d')!;
+        ctx.putImageData(
+          new ImageData(new Uint8ClampedArray(target.buffer.data), target.buffer.width, target.buffer.height),
+          0,
+          0
+        );
+        ctx.save();
+        ctx.translate(-target.offsetX, -target.offsetY);
+        traceBezierPath(ctx, targetPath);
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = Math.max(1, strokeWidth);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+        ctx.restore();
+        const out = ctx.getImageData(0, 0, target.buffer.width, target.buffer.height);
+        c.width = 0;
+        c.height = 0;
+        handleCommitPixelEdit(
+          target.layerId,
+          { width: target.buffer.width, height: target.buffer.height, data: out.data },
+          target.isMask,
+          label
+        );
+      };
+
+      if (cmd === 'paste-path' || cmd === 'paste-complete-stroke') {
+        const clip = pathClipboardRef.current;
+        if (!clip || clip.path.points.length === 0) {
+          notify('No copied path in clipboard. Right-click a path and choose Copy Path first.');
+          return;
+        }
+        const offset = 24;
+        const pasted: VectorPath = {
+          id: `path_${Date.now()}`,
+          name: `${clip.path.name} Copy`,
+          closed: clip.path.closed,
+          points: clip.path.points.map((pt) => ({
+            x: pt.x + offset,
+            y: pt.y + offset,
+            inX: pt.inX + offset,
+            inY: pt.inY + offset,
+            outX: pt.outX + offset,
+            outY: pt.outY + offset,
+          })),
+        };
+        updateDocument(
+          (d) => ({ ...d, paths: [...d.paths, pasted], activePathId: pasted.id }),
+          cmd === 'paste-complete-stroke' ? 'Paste Complete Stroke' : 'Paste Path'
+        );
+        if (cmd === 'paste-complete-stroke') {
+          const st = clip.stroke ?? { color: foregroundColor, size: brush.size, hardness: brush.hardness };
+          renderStrokeOnEditableLayer(pasted, st.color, st.size, 'Paste Complete Stroke');
+        }
         return;
       }
 
@@ -1473,6 +1582,190 @@ export default function App() {
         return;
       }
 
+      if (cmd === 'delete-path') {
+        updateDocument((d) => {
+          const nextPaths = d.paths.filter((p) => p.id !== path.id);
+          return {
+            ...d,
+            paths: nextPaths,
+            activePathId: nextPaths[nextPaths.length - 1]?.id ?? null,
+          };
+        }, 'Delete Path');
+        return;
+      }
+
+      if (cmd === 'copy-path' || cmd === 'copy-complete-stroke') {
+        pathClipboardRef.current = {
+          path: {
+            ...path,
+            points: path.points.map((pt) => ({ ...pt })),
+          },
+          stroke:
+            cmd === 'copy-complete-stroke'
+              ? { color: foregroundColor, size: brush.size, hardness: brush.hardness }
+              : undefined,
+        };
+        notify(
+          cmd === 'copy-complete-stroke'
+            ? `Copied path "${path.name}" with stroke (${brush.size}px ${foregroundColor}).`
+            : `Copied path "${path.name}".`
+        );
+        return;
+      }
+
+      if (cmd === 'create-vector-mask') {
+        if (!activeLayer) {
+          notify('Select a layer first to create a Vector Mask.');
+          return;
+        }
+        updateLayer(
+          activeLayer.id,
+          (l) => ({
+            ...l,
+            vectorMask: path.points.map((pt) => ({ ...pt })),
+            vectorMaskClosed: path.closed || path.points.length >= 3,
+            vectorMaskEnabled: true,
+            vectorMaskFeather: l.vectorMaskFeather ?? 0,
+            vectorMaskInverted: false,
+          }),
+          'Create Vector Mask'
+        );
+        notify(`Vector mask applied to "${activeLayer.name}".`);
+        return;
+      }
+
+      if (cmd === 'clipping-path') {
+        const nextFlag = !path.isClippingPath;
+        updateDocument(
+          (d) => ({
+            ...d,
+            paths: d.paths.map((p) =>
+              p.id === path.id ? { ...p, isClippingPath: nextFlag, closed: p.closed || p.points.length >= 3 } : { ...p, isClippingPath: false }
+            ),
+          }),
+          nextFlag ? 'Set Clipping Path' : 'Clear Clipping Path'
+        );
+        if (nextFlag && activeLayer) {
+          updateLayer(
+            activeLayer.id,
+            (l) => ({
+              ...l,
+              vectorMask: path.points.map((pt) => ({ ...pt })),
+              vectorMaskClosed: true,
+              vectorMaskEnabled: true,
+              vectorMaskInverted: false,
+            }),
+            'Apply Clipping Path'
+          );
+        }
+        notify(nextFlag ? `"${path.name}" set as Clipping Path.` : `Clipping Path cleared.`);
+        return;
+      }
+
+      if (cmd === 'define-custom-shape') {
+        const xs = path.points.map((p) => p.x);
+        const ys = path.points.map((p) => p.y);
+        const minX = Math.min(...xs);
+        const minY = Math.min(...ys);
+        const w = Math.max(10, Math.round(Math.max(...xs) - minX));
+        const h = Math.max(10, Math.round(Math.max(...ys) - minY));
+        const shapeLayer: Layer = {
+          id: `layer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: `Custom Shape ${activeDoc.layers.length + 1}`,
+          type: 'shape',
+          visible: true,
+          locked: false,
+          lockedPixels: false,
+          lockedPosition: false,
+          opacity: 100,
+          fillOpacity: 100,
+          blendMode: 'normal',
+          clippingMask: false,
+          parentId: null,
+          styles: {},
+          transform: { ...defaultTransform(), x: 0, y: 0 },
+          shape: {
+            kind: 'custom',
+            width: w,
+            height: h,
+            fillColor: toolOptions.shapeFillColor,
+            fillOpacity: 100,
+            strokeColor: toolOptions.shapeStrokeColor,
+            strokeWidth: toolOptions.shapeStrokeWidth,
+            cornerRadius: 0,
+            points: path.points.map((p) => ({ ...p })),
+            closed: path.closed || path.points.length >= 3,
+          },
+        };
+        updateDocument(
+          (d) => ({ ...d, layers: [...d.layers, shapeLayer], activeLayerId: shapeLayer.id }),
+          'Define Custom Shape'
+        );
+        try {
+          const saved = JSON.parse(localStorage.getItem('photoshopd_user_custom_shapes') || '[]');
+          saved.push({
+            id: `user_shape_${Date.now()}`,
+            name: path.name,
+            closed: path.closed || path.points.length >= 3,
+            points: path.points,
+          });
+          localStorage.setItem('photoshopd_user_custom_shapes', JSON.stringify(saved.slice(-50)));
+        } catch {
+          // ignore storage quota errors
+        }
+        notify(`Defined custom shape from "${path.name}".`);
+        return;
+      }
+
+      if (cmd === 'free-transform-points') {
+        const xs = path.points.map((p) => p.x);
+        const ys = path.points.map((p) => p.y);
+        const minX = Math.min(...xs);
+        const minY = Math.min(...ys);
+        const w = Math.max(10, Math.round(Math.max(...xs) - minX));
+        const h = Math.max(10, Math.round(Math.max(...ys) - minY));
+        const shapeLayer: Layer = {
+          id: `layer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: `${path.name} (Transform)`,
+          type: 'shape',
+          visible: true,
+          locked: false,
+          lockedPixels: false,
+          lockedPosition: false,
+          opacity: 100,
+          fillOpacity: 100,
+          blendMode: 'normal',
+          clippingMask: false,
+          parentId: null,
+          styles: {},
+          transform: { ...defaultTransform() },
+          shape: {
+            kind: 'custom',
+            width: w,
+            height: h,
+            fillColor: toolOptions.shapeFillColor,
+            fillOpacity: 0,
+            strokeColor: '#38BDF8',
+            strokeWidth: Math.max(1, toolOptions.shapeStrokeWidth),
+            cornerRadius: 0,
+            points: path.points.map((p) => ({ ...p })),
+            closed: path.closed,
+          },
+        };
+        if (activeLayer?.type === 'shape') {
+          setActiveTool('path-select');
+          setFreeTransformActive(true);
+        } else {
+          updateDocument(
+            (d) => ({ ...d, layers: [...d.layers, shapeLayer], activeLayerId: shapeLayer.id }),
+            'Free Transform Points'
+          );
+          setActiveTool('path-select');
+          setFreeTransformActive(true);
+        }
+        return;
+      }
+
       if (cmd === 'close-path') {
         updateDocument(
           (d) => ({
@@ -1481,24 +1774,46 @@ export default function App() {
           }),
           'Close Path'
         );
+        if (toolOptions.penMode === 'shape') {
+          const xs = path.points.map((p) => p.x);
+          const ys = path.points.map((p) => p.y);
+          const shapeLayer: Layer = {
+            id: `layer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: `Shape ${activeDoc.layers.length + 1}`,
+            type: 'shape',
+            visible: true,
+            locked: false,
+            lockedPixels: false,
+            lockedPosition: false,
+            opacity: 100,
+            fillOpacity: 100,
+            blendMode: 'normal',
+            clippingMask: false,
+            parentId: null,
+            styles: {},
+            transform: { ...defaultTransform() },
+            shape: {
+              kind: 'custom',
+              width: Math.max(10, Math.round(Math.max(...xs) - Math.min(...xs))),
+              height: Math.max(10, Math.round(Math.max(...ys) - Math.min(...ys))),
+              fillColor: toolOptions.shapeFillColor,
+              fillOpacity: 100,
+              strokeColor: toolOptions.shapeStrokeColor,
+              strokeWidth: toolOptions.shapeStrokeWidth,
+              cornerRadius: 0,
+              points: path.points.map((p) => ({ ...p })),
+              closed: true,
+            },
+          };
+          updateDocument(
+            (d) => ({ ...d, layers: [...d.layers, shapeLayer], activeLayerId: shapeLayer.id }),
+            'Pen Shape Layer'
+          );
+        } else if (toolOptions.penMode === 'pixels') {
+          renderStrokeOnEditableLayer({ ...path, closed: true }, foregroundColor, brush.size, 'Pen Pixels Stroke');
+        }
         return;
       }
-
-      const traceBezier = (ctx: CanvasRenderingContext2D) => {
-        ctx.beginPath();
-        ctx.moveTo(path.points[0].x, path.points[0].y);
-        for (let i = 1; i < path.points.length; i++) {
-          const prev = path.points[i - 1];
-          const curr = path.points[i];
-          ctx.bezierCurveTo(prev.outX, prev.outY, curr.inX, curr.inY, curr.x, curr.y);
-        }
-        if (path.closed && path.points.length > 2) {
-          const last = path.points[path.points.length - 1];
-          const first = path.points[0];
-          ctx.bezierCurveTo(last.outX, last.outY, first.inX, first.inY, first.x, first.y);
-          ctx.closePath();
-        }
-      };
 
       if (cmd === 'make-selection') {
         if (path.points.length < 3) {
@@ -1511,7 +1826,7 @@ export default function App() {
         c.height = dims.height;
         const ctx = c.getContext('2d')!;
         if (dims.isProxy) ctx.scale(dims.scale, dims.scale);
-        traceBezier(ctx);
+        traceBezierPath(ctx, path);
         ctx.closePath();
         ctx.fillStyle = '#FFFFFF';
         ctx.fill();
@@ -1534,6 +1849,11 @@ export default function App() {
           }),
           'Path to Selection'
         );
+        return;
+      }
+
+      if (cmd === 'stroke-path') {
+        renderStrokeOnEditableLayer(path, foregroundColor, brush.size, 'Stroke Path');
         return;
       }
 
@@ -1560,36 +1880,38 @@ export default function App() {
       );
       ctx.save();
       ctx.translate(-target.offsetX, -target.offsetY);
-      traceBezier(ctx);
-      if (cmd === 'fill-path') {
-        ctx.closePath();
-        ctx.fillStyle = foregroundColor;
-        ctx.fill();
-      } else {
-        ctx.strokeStyle = foregroundColor;
-        ctx.lineWidth = Math.max(1, brush.size);
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.stroke();
-      }
+      traceBezierPath(ctx, path);
+      ctx.closePath();
+      ctx.fillStyle = foregroundColor;
+      ctx.fill();
       ctx.restore();
       const out = ctx.getImageData(0, 0, target.buffer.width, target.buffer.height);
+      c.width = 0;
+      c.height = 0;
       handleCommitPixelEdit(
         target.layerId,
         { width: target.buffer.width, height: target.buffer.height, data: out.data },
         target.isMask,
-        cmd === 'fill-path' ? 'Fill Path' : 'Stroke Path'
+        'Fill Path'
       );
     },
     [
       activeDoc,
       activeLayer,
+      brush.hardness,
       brush.size,
       foregroundColor,
       handleCommitPixelEdit,
       handleEnsureEditableLayer,
       notify,
+      setActiveTool,
+      setFreeTransformActive,
+      toolOptions.penMode,
+      toolOptions.shapeFillColor,
+      toolOptions.shapeStrokeColor,
+      toolOptions.shapeStrokeWidth,
       updateDocument,
+      updateLayer,
     ]
   );
 
@@ -5802,6 +6124,24 @@ export default function App() {
           textCommitSignal={textCommitSignal}
           onEditingTextChange={setIsEditingText}
           onContextAction={(cmd) => {
+            if (cmd.startsWith('path:')) {
+              handlePathCommand(
+                cmd.slice(5) as
+                  | 'create-vector-mask'
+                  | 'delete-path'
+                  | 'define-custom-shape'
+                  | 'make-selection'
+                  | 'fill-path'
+                  | 'stroke-path'
+                  | 'clipping-path'
+                  | 'free-transform-points'
+                  | 'copy-path'
+                  | 'copy-complete-stroke'
+                  | 'paste-path'
+                  | 'paste-complete-stroke'
+              );
+              return;
+            }
             if (cmd === 'free-transform') setFreeTransformActive(true);
             else if (cmd === 'rename-layer' && activeLayer) triggerInlineRename(activeLayer.id);
             else if (cmd === 'duplicate-layer' && activeLayer) handleDuplicateLayer(activeLayer.id);

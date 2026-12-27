@@ -100,12 +100,13 @@ function toLogicalBounds(
 
 function prepareMaskData(
   layout: MaskStorageLayout,
-  mode: 'replace' | 'add' | 'subtract',
+  mode: 'replace' | 'add' | 'subtract' | 'intersect',
   existing?: SelectionMask | null
 ): Uint8ClampedArray {
   if (
     existing &&
     mode !== 'replace' &&
+    mode !== 'intersect' &&
     existing.width === layout.maskWidth &&
     existing.height === layout.maskHeight
   ) {
@@ -202,7 +203,7 @@ export function createRectSelection(
   ry: number,
   rw: number,
   rh: number,
-  mode: 'replace' | 'add' | 'subtract' = 'replace',
+  mode: 'replace' | 'add' | 'subtract' | 'intersect' = 'replace',
   existing?: SelectionMask | null
 ): SelectionMask {
   const layout = computeMaskStorageLayout(width, height);
@@ -218,10 +219,15 @@ export function createRectSelection(
   const x1 = Math.min(layout.maskWidth - 1, Math.ceil(lx1 * layout.scaleX));
   const y1 = Math.min(layout.maskHeight - 1, Math.ceil(ly1 * layout.scaleY));
 
+  const hasExisting = Boolean(
+    existing && existing.width === layout.maskWidth && existing.height === layout.maskHeight
+  );
+
   for (let y = y0; y <= y1; y++) {
     for (let x = x0; x <= x1; x++) {
       const idx = y * layout.maskWidth + x;
       if (mode === 'subtract') data[idx] = 0;
+      else if (mode === 'intersect') data[idx] = hasExisting ? existing!.data[idx] : 255;
       else data[idx] = 255;
     }
   }
@@ -241,7 +247,7 @@ export function createEllipseSelection(
   ry: number,
   rw: number,
   rh: number,
-  mode: 'replace' | 'add' | 'subtract' = 'replace',
+  mode: 'replace' | 'add' | 'subtract' | 'intersect' = 'replace',
   existing?: SelectionMask | null
 ): SelectionMask {
   const layout = computeMaskStorageLayout(width, height);
@@ -261,6 +267,8 @@ export function createEllipseSelection(
   const minY = Math.max(0, Math.floor(cy - ah));
   const maxY = Math.min(mh - 1, Math.ceil(cy + ah));
 
+  const hasExisting = Boolean(existing && existing.width === mw && existing.height === mh);
+
   for (let y = minY; y <= maxY; y++) {
     for (let x = minX; x <= maxX; x++) {
       const nx = (x - cx) / aw;
@@ -270,6 +278,7 @@ export function createEllipseSelection(
         const idx = y * mw + x;
         const aa = d > 0.92 ? clampByte(((1 - d) / 0.08) * 255) : 255;
         if (mode === 'subtract') data[idx] = Math.max(0, data[idx] - aa);
+        else if (mode === 'intersect') data[idx] = hasExisting ? Math.min(existing!.data[idx], aa) : aa;
         else data[idx] = Math.max(data[idx], aa);
       }
     }
@@ -285,7 +294,7 @@ export function createPolygonSelection(
   width: number,
   height: number,
   points: Array<{ x: number; y: number }>,
-  mode: 'replace' | 'add' | 'subtract' = 'replace',
+  mode: 'replace' | 'add' | 'subtract' | 'intersect' = 'replace',
   existing?: SelectionMask | null
 ): SelectionMask {
   const layout = computeMaskStorageLayout(width, height);
@@ -351,6 +360,7 @@ export function createPolygonSelection(
     if (nodes.length < 2) continue;
     nodes.sort((a, b) => a - b);
 
+    const hasExisting = Boolean(existing && existing.width === mw && existing.height === mh);
     const rowOff = y * mw;
     for (let k = 0; k + 1 < nodes.length; k += 2) {
       let sx = Math.ceil(nodes[k]);
@@ -362,7 +372,13 @@ export function createPolygonSelection(
       if (sx < 0) sx = 0;
       if (ex >= mw) ex = mw - 1;
       if (sx > ex) continue;
-      data.fill(fillVal, rowOff + sx, rowOff + ex + 1);
+      if (mode === 'intersect' && hasExisting) {
+        for (let x = sx; x <= ex; x++) {
+          data[rowOff + x] = existing!.data[rowOff + x];
+        }
+      } else {
+        data.fill(fillVal, rowOff + sx, rowOff + ex + 1);
+      }
       if (sx < rMinX) rMinX = sx;
       if (ex > rMaxX) rMaxX = ex;
       if (y < rMinY) rMinY = y;
@@ -419,12 +435,16 @@ export function magicWandSelect(
   startY: number,
   tolerance = 32,
   contiguous = true,
-  mode: 'replace' | 'add' | 'subtract' = 'replace',
+  mode: 'replace' | 'add' | 'subtract' | 'intersect' = 'replace',
   existing?: SelectionMask | null
 ): SelectionMask {
   const { width, height, data } = buf;
   const total = width * height;
-  const mask = existing && mode !== 'replace' ? new Uint8ClampedArray(existing.data) : new Uint8ClampedArray(total);
+  const hasExisting = Boolean(existing && existing.width === width && existing.height === height);
+  const mask =
+    existing && mode !== 'replace' && mode !== 'intersect'
+      ? new Uint8ClampedArray(existing.data)
+      : new Uint8ClampedArray(total);
   const sx = Math.max(0, Math.min(width - 1, Math.round(startX)));
   const sy = Math.max(0, Math.min(height - 1, Math.round(startY)));
   const sIdx = (sy * width + sx) * 4;
@@ -448,7 +468,7 @@ export function magicWandSelect(
         const db = data[p + 2] - tb;
         const da = data[p + 3] - ta;
         if (dr * dr + dg * dg + db * db + da * da <= tolSq) {
-          mask[i] = fillVal;
+          mask[i] = mode === 'intersect' && hasExisting ? existing!.data[i] : fillVal;
           if (x < rMinX) rMinX = x;
           if (x > rMaxX) rMaxX = x;
           if (y < rMinY) rMinY = y;
@@ -498,7 +518,13 @@ export function magicWandSelect(
       }
 
       visited.fill(1, row + lx, row + rx + 1);
-      mask.fill(fillVal, row + lx, row + rx + 1);
+      if (mode === 'intersect' && hasExisting) {
+        for (let x = lx; x <= rx; x++) {
+          mask[row + x] = existing!.data[row + x];
+        }
+      } else {
+        mask.fill(fillVal, row + lx, row + rx + 1);
+      }
       if (lx < rMinX) rMinX = lx;
       if (rx > rMaxX) rMaxX = rx;
       if (y < rMinY) rMinY = y;
@@ -576,11 +602,15 @@ export function objectSelectInBox(
   rw: number,
   rh: number,
   tolerance = 32,
-  mode: 'replace' | 'add' | 'subtract' = 'replace',
+  mode: 'replace' | 'add' | 'subtract' | 'intersect' = 'replace',
   existing?: SelectionMask | null
 ): SelectionMask {
   const { width, height, data } = buf;
-  const mask = existing && mode !== 'replace' ? new Uint8ClampedArray(existing.data) : new Uint8ClampedArray(width * height);
+  const hasExisting = Boolean(existing && existing.width === width && existing.height === height);
+  const mask =
+    existing && mode !== 'replace' && mode !== 'intersect'
+      ? new Uint8ClampedArray(existing.data)
+      : new Uint8ClampedArray(width * height);
   const x0 = Math.max(0, Math.round(Math.min(rx, rx + rw)));
   const y0 = Math.max(0, Math.round(Math.min(ry, ry + rh)));
   const x1 = Math.min(width - 1, Math.round(Math.max(rx, rx + rw)));
@@ -642,7 +672,9 @@ export function objectSelectInBox(
     for (let x = x0; x <= x1; x++) {
       if (localMask[(y - y0) * bw + (x - x0)] > 0) {
         const idx = y * width + x;
-        mask[idx] = mode === 'subtract' ? 0 : 255;
+        if (mode === 'subtract') mask[idx] = 0;
+        else if (mode === 'intersect') mask[idx] = hasExisting ? existing!.data[idx] : 255;
+        else mask[idx] = 255;
       }
     }
   }

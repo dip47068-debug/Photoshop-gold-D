@@ -1,6 +1,7 @@
 import { PixelBuffer, SelectionMask } from './types';
 import { clampByte } from './color';
 import { sampleSelectionMaskAtDoc } from './selection';
+import { byteBufferPool } from './memoryPool';
 
 export type FilterId =
   | 'gaussian-blur'
@@ -346,9 +347,104 @@ function boxBlurV(src: Uint8ClampedArray, dst: Uint8ClampedArray, w: number, h: 
   }
 }
 
+function downsampleRgba2x(
+  src: Uint8ClampedArray,
+  w: number,
+  h: number
+): { data: Uint8ClampedArray; dw: number; dh: number } {
+  const dw = Math.max(1, (w + 1) >> 1);
+  const dh = Math.max(1, (h + 1) >> 1);
+  const out = byteBufferPool.acquireUint8Clamped(dw * dh * 4);
+  const wm1 = w - 1;
+  const hm1 = h - 1;
+  const w4 = w * 4;
+  for (let dy = 0; dy < dh; dy++) {
+    const sy0 = dy << 1;
+    const sy1 = sy0 + 1 <= hm1 ? sy0 + 1 : hm1;
+    const r0 = sy0 * w4;
+    const r1 = sy1 * w4;
+    let di = dy * dw * 4;
+    for (let dx = 0; dx < dw; dx++) {
+      const sx0 = (dx << 1) * 4;
+      const sx1 = (dx << 1) + 1 <= wm1 ? sx0 + 4 : sx0;
+      const i00 = r0 + sx0;
+      const i01 = r0 + sx1;
+      const i10 = r1 + sx0;
+      const i11 = r1 + sx1;
+      out[di] = (src[i00] + src[i01] + src[i10] + src[i11] + 2) >> 2;
+      out[di + 1] = (src[i00 + 1] + src[i01 + 1] + src[i10 + 1] + src[i11 + 1] + 2) >> 2;
+      out[di + 2] = (src[i00 + 2] + src[i01 + 2] + src[i10 + 2] + src[i11 + 2] + 2) >> 2;
+      out[di + 3] = (src[i00 + 3] + src[i01 + 3] + src[i10 + 3] + src[i11 + 3] + 2) >> 2;
+      di += 4;
+    }
+  }
+  return { data: out, dw, dh };
+}
+
+function upsampleRgbaBilinear(
+  src: Uint8ClampedArray,
+  dw: number,
+  dh: number,
+  w: number,
+  h: number
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(w * h * 4);
+  const dw4 = dw * 4;
+  const xMax = dw - 1;
+  const yMax = dh - 1;
+  for (let y = 0; y < h; y++) {
+    const y0 = y >> 1;
+    const y1 = (y & 1) && y0 < yMax ? y0 + 1 : y0;
+    const r0 = y0 * dw4;
+    const r1 = y1 * dw4;
+    let di = y * w * 4;
+    if (y0 === y1) {
+      for (let x = 0; x < w; x++) {
+        const x0 = x >> 1;
+        const i0 = r0 + (x0 << 2);
+        if ((x & 1) && x0 < xMax) {
+          const i1 = i0 + 4;
+          out[di] = (src[i0] + src[i1] + 1) >> 1;
+          out[di + 1] = (src[i0 + 1] + src[i1 + 1] + 1) >> 1;
+          out[di + 2] = (src[i0 + 2] + src[i1 + 2] + 1) >> 1;
+          out[di + 3] = (src[i0 + 3] + src[i1 + 3] + 1) >> 1;
+        } else {
+          out[di] = src[i0];
+          out[di + 1] = src[i0 + 1];
+          out[di + 2] = src[i0 + 2];
+          out[di + 3] = src[i0 + 3];
+        }
+        di += 4;
+      }
+    } else {
+      for (let x = 0; x < w; x++) {
+        const x0 = x >> 1;
+        const i00 = r0 + (x0 << 2);
+        const i10 = r1 + (x0 << 2);
+        if ((x & 1) && x0 < xMax) {
+          const i01 = i00 + 4;
+          const i11 = i10 + 4;
+          out[di] = (src[i00] + src[i01] + src[i10] + src[i11] + 2) >> 2;
+          out[di + 1] = (src[i00 + 1] + src[i01 + 1] + src[i10 + 1] + src[i11 + 1] + 2) >> 2;
+          out[di + 2] = (src[i00 + 2] + src[i01 + 2] + src[i10 + 2] + src[i11 + 2] + 2) >> 2;
+          out[di + 3] = (src[i00 + 3] + src[i01 + 3] + src[i10 + 3] + src[i11 + 3] + 2) >> 2;
+        } else {
+          out[di] = (src[i00] + src[i10] + 1) >> 1;
+          out[di + 1] = (src[i00 + 1] + src[i10 + 1] + 1) >> 1;
+          out[di + 2] = (src[i00 + 2] + src[i10 + 2] + 1) >> 1;
+          out[di + 3] = (src[i00 + 3] + src[i10 + 3] + 1) >> 1;
+        }
+        di += 4;
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * O(W*H) constant-time Gaussian blur via 3-pass separable sliding-window box blur.
- * Visually indistinguishable from a true Gaussian kernel and 30x-100x faster at large radii.
+ * Automatically uses a 2x downsampled pass for large radii (r >= 8) to achieve ~4x higher throughput
+ * with visually indistinguishable smoothing and pooled scratch memory.
  */
 export function gaussianBlur(src: PixelBuffer, radius: number): PixelBuffer {
   const { width, height, data } = src;
@@ -356,18 +452,40 @@ export function gaussianBlur(src: PixelBuffer, radius: number): PixelBuffer {
     return { width, height, data: new Uint8ClampedArray(data) };
   }
   const r = Math.max(0.5, Math.min(120, radius));
+  if (r >= 8 && width >= 256 && height >= 256) {
+    const { data: smallA, dw, dh } = downsampleRgba2x(data, width, height);
+    const smallB = byteBufferPool.acquireUint8Clamped(dw * dh * 4);
+    const sigma = Math.max(0.5, r / 4);
+    const sizes = boxesForGauss(sigma, 3);
+    try {
+      for (let pass = 0; pass < 3; pass++) {
+        const br = (sizes[pass] - 1) >> 1;
+        if (br <= 0) continue;
+        boxBlurH(smallA, smallB, dw, dh, br);
+        boxBlurV(smallB, smallA, dw, dh, br);
+      }
+      return { width, height, data: upsampleRgbaBilinear(smallA, dw, dh, width, height) };
+    } finally {
+      byteBufferPool.releaseUint8Clamped(smallA);
+      byteBufferPool.releaseUint8Clamped(smallB);
+    }
+  }
+
   const sigma = Math.max(0.5, r / 2);
   const sizes = boxesForGauss(sigma, 3);
   const a = new Uint8ClampedArray(data);
-  const b = new Uint8ClampedArray(data.length);
-
-  for (let pass = 0; pass < 3; pass++) {
-    const br = (sizes[pass] - 1) >> 1;
-    if (br <= 0) continue;
-    boxBlurH(a, b, width, height, br);
-    boxBlurV(b, a, width, height, br);
+  const b = byteBufferPool.acquireUint8Clamped(data.length);
+  try {
+    for (let pass = 0; pass < 3; pass++) {
+      const br = (sizes[pass] - 1) >> 1;
+      if (br <= 0) continue;
+      boxBlurH(a, b, width, height, br);
+      boxBlurV(b, a, width, height, br);
+    }
+    return { width, height, data: a };
+  } finally {
+    byteBufferPool.releaseUint8Clamped(b);
   }
-  return { width, height, data: a };
 }
 
 /** Fast weighted Float32 horizontal sliding box blur for 5 channels [R*w, G*w, B*w, A*w, w]. */
@@ -779,63 +897,122 @@ export function applyFilterToBuffer(
       const rad = ((params.angle ?? 0) * Math.PI) / 180;
       const dx = Math.cos(rad);
       const dy = Math.sin(rad);
-      // Cap sample taps evenly across [-dist, dist] so even large distances stay silky smooth
-      const maxHalfTaps = 12;
-      const step = dist > maxHalfTaps ? dist / maxHalfTaps : 1;
-      const offXArr: number[] = [];
-      const offYArr: number[] = [];
-      const offIdxArr: number[] = [];
-      for (let t = -dist; t <= dist + 0.001; t += step) {
-        const ox = Math.round(dx * t);
-        const oy = Math.round(dy * t);
-        offXArr.push(ox);
-        offYArr.push(oy);
-        offIdxArr.push((oy * width + ox) * 4);
-      }
-      const sampleCount = offXArr.length;
-      const invSamples = 1 / sampleCount;
-      const oxList = Int32Array.from(offXArr);
-      const oyList = Int32Array.from(offYArr);
-      const oIdxList = Int32Array.from(offIdxArr);
+      const absDx = Math.abs(dx);
+      const absDy = Math.abs(dy);
       const wm1 = width - 1;
       const hm1 = height - 1;
-      const padX = Math.ceil(Math.abs(dx * dist));
-      const padY = Math.ceil(Math.abs(dy * dist));
       const out = new Uint8ClampedArray(data.length);
 
-      for (let y = 0; y < height; y++) {
-        const row = y * width;
-        const innerY = y >= padY && y + padY <= hm1;
+      // Exact O(W*H) bijective sheared 1D sliding-window box blur along the motion angle:
+      // only 2 pixel reads per output pixel regardless of blur distance, zero tap banding.
+      if (absDx >= absDy) {
+        const slope = dy / (dx === 0 ? 1e-6 : dx);
+        const halfLen = Math.max(1, Math.round(dist * absDx));
+        const win = halfLen + halfLen + 1;
+        const invWin = 1 / win;
+        const yOff = new Int32Array(width);
+        let minOff = 0;
+        let maxOff = 0;
         for (let x = 0; x < width; x++) {
-          let r = 0, g = 0, b = 0, a = 0;
-          const baseIdx = (row + x) * 4;
-          if (innerY && x >= padX && x + padX <= wm1) {
-            for (let s = 0; s < sampleCount; s++) {
-              const idx = baseIdx + oIdxList[s];
-              r += data[idx];
-              g += data[idx + 1];
-              b += data[idx + 2];
-              a += data[idx + 3];
+          const v = Math.round(x * slope);
+          yOff[x] = v;
+          if (v < minOff) minOff = v;
+          if (v > maxOff) maxOff = v;
+        }
+        const y0Start = -maxOff;
+        const y0End = hm1 - minOff;
+        const rowStride = width * 4;
+        const sampleRow = (sx: number, sy: number): number => {
+          const cx = sx < 0 ? 0 : sx > wm1 ? wm1 : sx;
+          const cy = sy < 0 ? 0 : sy > hm1 ? hm1 : sy;
+          return cy * rowStride + cx * 4;
+        };
+
+        for (let y0 = y0Start; y0 <= y0End; y0++) {
+          let sr = 0, sg = 0, sb = 0, sa = 0;
+          // Initialize window around x = 0 -> [-halfLen .. +halfLen]
+          for (let k = -halfLen; k <= halfLen; k++) {
+            const ky = y0 + Math.round(k * slope);
+            const idx = sampleRow(k, ky);
+            sr += data[idx];
+            sg += data[idx + 1];
+            sb += data[idx + 2];
+            sa += data[idx + 3];
+          }
+          for (let x = 0; x < width; x++) {
+            const cy = y0 + yOff[x];
+            if (cy >= 0 && cy <= hm1) {
+              const di = cy * rowStride + x * 4;
+              out[di] = (sr * invWin + 0.5) | 0;
+              out[di + 1] = (sg * invWin + 0.5) | 0;
+              out[di + 2] = (sb * invWin + 0.5) | 0;
+              out[di + 3] = (sa * invWin + 0.5) | 0;
             }
-          } else {
-            for (let s = 0; s < sampleCount; s++) {
-              let sx = x + oxList[s];
-              let sy = y + oyList[s];
-              if (sx < 0) sx = 0;
-              else if (sx > wm1) sx = wm1;
-              if (sy < 0) sy = 0;
-              else if (sy > hm1) sy = hm1;
-              const idx = (sy * width + sx) * 4;
-              r += data[idx];
-              g += data[idx + 1];
-              b += data[idx + 2];
-              a += data[idx + 3];
+            if (x + 1 < width) {
+              const oldX = x - halfLen;
+              const newX = x + halfLen + 1;
+              const oldIdx = sampleRow(oldX, y0 + Math.round(oldX * slope));
+              const newIdx = sampleRow(newX, y0 + Math.round(newX * slope));
+              sr += data[newIdx] - data[oldIdx];
+              sg += data[newIdx + 1] - data[oldIdx + 1];
+              sb += data[newIdx + 2] - data[oldIdx + 2];
+              sa += data[newIdx + 3] - data[oldIdx + 3];
             }
           }
-          out[baseIdx] = (r * invSamples + 0.5) | 0;
-          out[baseIdx + 1] = (g * invSamples + 0.5) | 0;
-          out[baseIdx + 2] = (b * invSamples + 0.5) | 0;
-          out[baseIdx + 3] = (a * invSamples + 0.5) | 0;
+        }
+      } else {
+        const slope = dx / (dy === 0 ? 1e-6 : dy);
+        const halfLen = Math.max(1, Math.round(dist * absDy));
+        const win = halfLen + halfLen + 1;
+        const invWin = 1 / win;
+        const xOff = new Int32Array(height);
+        let minOff = 0;
+        let maxOff = 0;
+        for (let y = 0; y < height; y++) {
+          const v = Math.round(y * slope);
+          xOff[y] = v;
+          if (v < minOff) minOff = v;
+          if (v > maxOff) maxOff = v;
+        }
+        const x0Start = -maxOff;
+        const x0End = wm1 - minOff;
+        const rowStride = width * 4;
+        const sampleCol = (sx: number, sy: number): number => {
+          const cx = sx < 0 ? 0 : sx > wm1 ? wm1 : sx;
+          const cy = sy < 0 ? 0 : sy > hm1 ? hm1 : sy;
+          return cy * rowStride + cx * 4;
+        };
+
+        for (let x0 = x0Start; x0 <= x0End; x0++) {
+          let sr = 0, sg = 0, sb = 0, sa = 0;
+          for (let k = -halfLen; k <= halfLen; k++) {
+            const kx = x0 + Math.round(k * slope);
+            const idx = sampleCol(kx, k);
+            sr += data[idx];
+            sg += data[idx + 1];
+            sb += data[idx + 2];
+            sa += data[idx + 3];
+          }
+          for (let y = 0; y < height; y++) {
+            const cx = x0 + xOff[y];
+            if (cx >= 0 && cx <= wm1) {
+              const di = y * rowStride + cx * 4;
+              out[di] = (sr * invWin + 0.5) | 0;
+              out[di + 1] = (sg * invWin + 0.5) | 0;
+              out[di + 2] = (sb * invWin + 0.5) | 0;
+              out[di + 3] = (sa * invWin + 0.5) | 0;
+            }
+            if (y + 1 < height) {
+              const oldY = y - halfLen;
+              const newY = y + halfLen + 1;
+              const oldIdx = sampleCol(x0 + Math.round(oldY * slope), oldY);
+              const newIdx = sampleCol(x0 + Math.round(newY * slope), newY);
+              sr += data[newIdx] - data[oldIdx];
+              sg += data[newIdx + 1] - data[oldIdx + 1];
+              sb += data[newIdx + 2] - data[oldIdx + 2];
+              sa += data[newIdx + 3] - data[oldIdx + 3];
+            }
+          }
         }
       }
       result = { width, height, data: out };

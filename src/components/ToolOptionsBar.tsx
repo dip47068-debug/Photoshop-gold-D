@@ -53,7 +53,7 @@ import {
 } from '../engine/customShapes';
 
 export interface ToolOptionsState {
-  selectionMode: 'replace' | 'add' | 'subtract';
+  selectionMode: 'replace' | 'add' | 'subtract' | 'intersect';
   feather: number;
   tolerance: number;
   contiguous: boolean;
@@ -96,6 +96,7 @@ export interface ToolOptionsState {
   frameShape?: 'rectangle' | 'ellipse';
   artHistoryStyle?: 'tight-short' | 'tight-long' | 'loose-curl' | 'dab' | 'tight-curl';
   artHistoryArea?: number;
+  penMode?: 'path' | 'shape' | 'pixels';
 }
 
 interface ToolOptionsBarProps {
@@ -118,7 +119,23 @@ interface ToolOptionsBarProps {
   onChangeAlignReferenceMode?: (mode: 'auto' | 'selection' | 'canvas') => void;
   selectedLayerCount?: number;
   onOpenSelectAndMask?: () => void;
-  onPathCommand?: (cmd: 'make-selection' | 'fill-path' | 'stroke-path' | 'close-path' | 'new-path') => void;
+  onPathCommand?: (
+    cmd:
+      | 'make-selection'
+      | 'fill-path'
+      | 'stroke-path'
+      | 'close-path'
+      | 'new-path'
+      | 'create-vector-mask'
+      | 'delete-path'
+      | 'define-custom-shape'
+      | 'clipping-path'
+      | 'free-transform-points'
+      | 'copy-path'
+      | 'copy-complete-stroke'
+      | 'paste-path'
+      | 'paste-complete-stroke'
+  ) => void;
   onResetView?: (mode: '100' | 'fit' | 'reset-rotation') => void;
   defaultTextStyle: TextData;
   onChangeTextStyle: (patch: Partial<TextData>, historyLabel?: string) => void;
@@ -1852,7 +1869,7 @@ const ToolOptionsBarInner: React.FC<ToolOptionsBarProps> = ({
         {isSelectionLike && (
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-1 bg-[#181a1e] p-0.5 rounded border border-[#323640]">
-              {(['replace', 'add', 'subtract'] as const).map((m) => (
+              {(['replace', 'add', 'subtract', 'intersect'] as const).map((m) => (
                 <button
                   key={m}
                   type="button"
@@ -2345,13 +2362,31 @@ const ToolOptionsBarInner: React.FC<ToolOptionsBarProps> = ({
 
         {isPenOrPathTool && onPathCommand && (
           <div className="flex items-center gap-1.5">
+            <select
+              aria-label="Pen Mode"
+              value={options.penMode ?? 'path'}
+              onChange={(e) => onChangeOptions({ penMode: e.target.value as 'path' | 'shape' | 'pixels' })}
+              className="bg-[#181a1e] border border-[#323640] rounded px-1.5 py-0.5 text-[11px]"
+            >
+              <option value="path">Path</option>
+              <option value="shape">Shape</option>
+              <option value="pixels">Pixels</option>
+            </select>
             <button
               type="button"
               onClick={() => onPathCommand('make-selection')}
               disabled={!doc?.paths.some((p) => p.id === doc.activePathId && p.points.length >= 2)}
               className="px-2 py-0.5 rounded bg-[#272a33] hover:bg-[#323640] disabled:opacity-40 border border-[#323640] text-[11px] whitespace-nowrap"
             >
-              Make Selection
+              Selection
+            </button>
+            <button
+              type="button"
+              onClick={() => onPathCommand('create-vector-mask')}
+              disabled={!doc?.paths.some((p) => p.id === doc.activePathId && p.points.length >= 2)}
+              className="px-2 py-0.5 rounded bg-[#272a33] hover:bg-[#323640] disabled:opacity-40 border border-[#323640] text-[11px] whitespace-nowrap"
+            >
+              Mask
             </button>
             <button
               type="button"

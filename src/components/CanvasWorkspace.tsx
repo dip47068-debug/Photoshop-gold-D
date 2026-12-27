@@ -1442,12 +1442,20 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       await Promise.all(Array.from({ length: concurrency }, () => workerLoop()));
     };
 
+    let settleTimer: number | null = null;
     if (pending.length > 0 && !isDragging) {
-      void processTileStream();
+      // Debounce async disk/worker tile decoding briefly so rapid zoom/pan stays lag-free while cached tiles paint instantly
+      settleTimer = window.setTimeout(() => {
+        if (!cancelled) void processTileStream();
+      }, 65);
     }
 
     return () => {
       cancelled = true;
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
       if (tileRenderRafRef.current !== null) {
         cancelAnimationFrame(tileRenderRafRef.current);
         tileRenderRafRef.current = null;
@@ -3684,13 +3692,13 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     const mode = dragModeRef.current;
 
     if (mode.kind === 'pan') {
-      const nextPanX = Math.round(mode.initPanX + (e.clientX - startPtRef.current.x));
-      const nextPanY = Math.round(mode.initPanY + (e.clientY - startPtRef.current.y));
+      const nextPanX = mode.initPanX + (e.clientX - startPtRef.current.x);
+      const nextPanY = mode.initPanY + (e.clientY - startPtRef.current.y);
       viewportDragResultRef.current = { panX: nextPanX, panY: nextPanY };
       scheduleDragFlush(() => {
         if (viewportWrapRef.current) {
           const d = docRef.current;
-          viewportWrapRef.current.style.transform = `translate(${nextPanX}px, ${nextPanY}px) scale(${d.zoom}) rotate(${d.rotation}deg)`;
+          viewportWrapRef.current.style.transform = `translate3d(${nextPanX}px, ${nextPanY}px, 0) scale(${d.zoom}) rotate(${d.rotation}deg)`;
         }
       });
       return;
@@ -3702,7 +3710,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       scheduleDragFlush(() => {
         if (viewportWrapRef.current) {
           const d = docRef.current;
-          viewportWrapRef.current.style.transform = `translate(${d.panX}px, ${d.panY}px) scale(${d.zoom}) rotate(${nextRot}deg)`;
+          viewportWrapRef.current.style.transform = `translate3d(${d.panX}px, ${d.panY}px, 0) scale(${d.zoom}) rotate(${nextRot}deg)`;
         }
       });
       return;
@@ -3712,13 +3720,12 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       const dx = e.clientX - startPtRef.current.x;
       if (Math.abs(dx) > 4) mode.moved = true;
       const minZ = computeDynamicMinZoom(docRef.current.width, docRef.current.height);
-      const rawZ = Math.max(minZ, Math.min(MAX_ZOOM, mode.initZoom * Math.pow(1.005, dx)));
-      const nextZ = Number(rawZ.toFixed(rawZ < 0.01 ? 6 : 4));
+      const nextZ = Math.max(minZ, Math.min(MAX_ZOOM, mode.initZoom * Math.pow(1.005, dx)));
       viewportDragResultRef.current = { zoom: nextZ };
       scheduleDragFlush(() => {
         if (viewportWrapRef.current) {
           const d = docRef.current;
-          viewportWrapRef.current.style.transform = `translate(${d.panX}px, ${d.panY}px) scale(${nextZ}) rotate(${d.rotation}deg)`;
+          viewportWrapRef.current.style.transform = `translate3d(${d.panX}px, ${d.panY}px, 0) scale(${nextZ}) rotate(${d.rotation}deg)`;
         }
       });
       return;
@@ -4281,8 +4288,9 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     const fgRgbOnce = hexToRgb(foregroundColor);
     const bgRgbOnce = hexToRgb(backgroundColor);
 
+    const frameSliceMs = Math.max(4, Math.min(10, displaySyncMonitor.getFrameBudgetMs() * 0.65));
     for (let sIdx = 0; sIdx < condensed.length; sIdx++) {
-      if (!flushAll && sIdx > 0 && brush.size >= 350 && !gpuStrokeRef.current && performance.now() - sliceStartMs >= 12) {
+      if (!flushAll && sIdx > 0 && brush.size >= 240 && !gpuStrokeRef.current && performance.now() - sliceStartMs >= frameSliceMs) {
         pendingBrushSamplesRef.current.unshift(...condensed.slice(sIdx));
         scheduleBrushQueueFlush();
         break;
@@ -4291,7 +4299,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       strokeSampleCountRef.current += 1;
       const rawSamplePt = { x: sample.x, y: sample.y };
       const stepPt =
-        activeTool === 'brush' || activeTool === 'mixer-brush'
+        activeTool === 'brush' || activeTool === 'mixer-brush' || activeTool === 'eraser' || activeTool === 'bg-eraser'
           ? smoothPointerPoint(smoothedPtRef.current ?? rawSamplePt, rawSamplePt, brush.smoothing)
           : rawSamplePt;
       smoothedPtRef.current = stepPt;
@@ -5201,7 +5209,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       >
         <div
           ref={viewportWrapRef}
-          className="relative shrink-0 shadow-2xl"
+          className={`relative shrink-0 ${doc.width * doc.height > 4_000_000 ? '' : 'shadow-2xl'}`}
           style={{
             ...transparencyStyle,
             width: doc.width,
@@ -5210,6 +5218,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             transform: `translate3d(${doc.panX}px, ${doc.panY}px, 0) scale(${doc.zoom}) rotate(${doc.rotation}deg)`,
             transformOrigin: 'center center',
             willChange: 'transform',
+            backfaceVisibility: 'hidden',
             contain: 'layout style',
           }}
         >
@@ -6136,6 +6145,41 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
                   { label: 'Content-Aware Fill...', cmd: 'content-aware-fill' },
                   { label: 'Fill...', cmd: 'fill-dialog' },
                   { label: 'Stroke...', cmd: 'stroke-dialog' },
+                ].map((item) => (
+                  <button
+                    key={item.cmd}
+                    role="menuitem"
+                    type="button"
+                    onClick={() => {
+                      onContextAction(item.cmd);
+                      setContextMenu(null);
+                    }}
+                    className="w-full pl-[30px] pr-3 py-[3px] text-left hover:bg-[#3875d7] hover:text-white transition-none"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </>
+            )}
+
+            {(['pen', 'freeform-pen', 'curvature-pen', 'add-anchor', 'delete-anchor', 'convert-point', 'path-select', 'direct-select'].includes(activeTool) ||
+              doc.paths.some((p) => p.id === doc.activePathId && p.points.length > 0)) && (
+              <>
+                <div className="my-1 border-t border-[#444444]" />
+                <div className="px-3 py-0.5 text-[10px] uppercase tracking-wider text-[#9ca3af]">Path</div>
+                {[
+                  { label: 'Create Vector Mask', cmd: 'path:create-vector-mask' },
+                  { label: 'Delete Path', cmd: 'path:delete-path' },
+                  { label: 'Define Custom Shape...', cmd: 'path:define-custom-shape' },
+                  { label: 'Make Selection...', cmd: 'path:make-selection' },
+                  { label: 'Fill Path...', cmd: 'path:fill-path' },
+                  { label: 'Stroke Path...', cmd: 'path:stroke-path' },
+                  { label: 'Clipping Path', cmd: 'path:clipping-path' },
+                  { label: 'Free Transform Points', cmd: 'path:free-transform-points' },
+                  { label: 'Copy Path', cmd: 'path:copy-path' },
+                  { label: 'Copy Complete Stroke', cmd: 'path:copy-complete-stroke' },
+                  { label: 'Paste Path', cmd: 'path:paste-path' },
+                  { label: 'Paste Complete Stroke', cmd: 'path:paste-complete-stroke' },
                 ].map((item) => (
                   <button
                     key={item.cmd}

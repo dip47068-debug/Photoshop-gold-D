@@ -1736,9 +1736,9 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                     className="bg-[#14161a] border border-[#323640] rounded px-2 py-1"
                   >
                     <option value="auto">Automatic (Detect System RAM)</option>
-                    <option value="high-quality">High Performance (GPU &amp; Max Cache)</option>
-                    <option value="balanced">Balanced (Recommended)</option>
-                    <option value="low-end">Memory Saver (Low RAM)</option>
+                    <option value="low-end">Mode A — Lightweight Mode (Low RAM / Fast Preview)</option>
+                    <option value="balanced">Mode B — Balanced Mode (Recommended)</option>
+                    <option value="high-quality">Mode C — Professional Quality Mode (GPU &amp; Max Cache)</option>
                     <option value="2gb">2 GB — Ultra Low Memory</option>
                     <option value="4gb">4 GB — Low Memory</option>
                     <option value="6gb">6 GB — Standard</option>

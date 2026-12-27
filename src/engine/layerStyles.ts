@@ -470,45 +470,154 @@ function compositeInteriorEffect(
 }
 
 // Fast O(W*H) sliding-window separable box blur on Float32Array alpha [0..1]
-function boxBlurFloat(src: Float32Array, w: number, h: number, radius: number, passes = 2): Float32Array {
+// Uses a 2x downscaled blur pass for large radii (>= 8, or >= 4 in fastPreview) for ~4x higher throughput.
+function boxBlurFloatCore(src: Float32Array, w: number, h: number, radius: number, passes: number): Float32Array {
   const r = Math.max(0, Math.round(radius));
-  if (r === 0) return new Float32Array(src);
-  let cur = new Float32Array(src);
-  let tmp = new Float32Array(w * h);
+  if (r === 0 || w <= 0 || h <= 0) return new Float32Array(src);
+  const cur = new Float32Array(src);
+  const tmp = new Float32Array(w * h);
   const diam = r * 2 + 1;
+  const invDiam = 1 / diam;
+  const wm1 = w - 1;
+  const hm1 = h - 1;
 
   for (let pass = 0; pass < passes; pass++) {
     // Horizontal
     for (let y = 0; y < h; y++) {
       const row = y * w;
-      let sum = 0;
-      for (let i = -r; i <= r; i++) {
-        sum += cur[row + Math.max(0, Math.min(w - 1, i))];
+      const first = cur[row];
+      const last = cur[row + wm1];
+      let sum = (r + 1) * first;
+      for (let i = 1; i <= r; i++) {
+        sum += cur[row + (i < w ? i : wm1)];
       }
-      tmp[row] = sum / diam;
-      for (let x = 1; x < w; x++) {
-        const addIdx = row + Math.min(w - 1, x + r);
-        const subIdx = row + Math.max(0, x - r - 1);
-        sum += cur[addIdx] - cur[subIdx];
-        tmp[row + x] = sum / diam;
+      tmp[row] = sum * invDiam;
+      const leftEnd = Math.min(r, wm1);
+      for (let x = 1; x <= leftEnd; x++) {
+        const rx = x + r;
+        sum += cur[row + (rx <= wm1 ? rx : wm1)] - first;
+        tmp[row + x] = sum * invDiam;
+      }
+      const midEnd = w - r;
+      if (midEnd > leftEnd + 1) {
+        let li = row;
+        let ri = row + r + r + 1;
+        for (let x = leftEnd + 1; x < midEnd; x++) {
+          sum += cur[ri++] - cur[li++];
+          tmp[row + x] = sum * invDiam;
+        }
+      }
+      const rightStart = Math.max(leftEnd + 1, midEnd);
+      for (let x = rightStart; x < w; x++) {
+        const lx = x - r - 1;
+        sum += last - cur[row + (lx >= 0 ? lx : 0)];
+        tmp[row + x] = sum * invDiam;
       }
     }
     // Vertical
     for (let x = 0; x < w; x++) {
-      let sum = 0;
-      for (let i = -r; i <= r; i++) {
-        sum += tmp[Math.max(0, Math.min(h - 1, i)) * w + x];
+      const first = tmp[x];
+      const last = tmp[hm1 * w + x];
+      let sum = (r + 1) * first;
+      for (let i = 1; i <= r; i++) {
+        sum += tmp[(i < h ? i : hm1) * w + x];
       }
-      cur[x] = sum / diam;
-      for (let y = 1; y < h; y++) {
-        const addIdx = Math.min(h - 1, y + r) * w + x;
-        const subIdx = Math.max(0, y - r - 1) * w + x;
-        sum += tmp[addIdx] - tmp[subIdx];
-        cur[y * w + x] = sum / diam;
+      cur[x] = sum * invDiam;
+      const topEnd = Math.min(r, hm1);
+      for (let y = 1; y <= topEnd; y++) {
+        const ry = y + r;
+        sum += tmp[(ry <= hm1 ? ry : hm1) * w + x] - first;
+        cur[y * w + x] = sum * invDiam;
+      }
+      const midEnd = h - r;
+      if (midEnd > topEnd + 1) {
+        let li = x;
+        let ri = (r + r + 1) * w + x;
+        let ti = (topEnd + 1) * w + x;
+        for (let y = topEnd + 1; y < midEnd; y++) {
+          sum += tmp[ri] - tmp[li];
+          cur[ti] = sum * invDiam;
+          li += w;
+          ri += w;
+          ti += w;
+        }
+      }
+      const botStart = Math.max(topEnd + 1, midEnd);
+      for (let y = botStart; y < h; y++) {
+        const ly = y - r - 1;
+        sum += last - tmp[(ly >= 0 ? ly : 0) * w + x];
+        cur[y * w + x] = sum * invDiam;
       }
     }
   }
   return cur;
+}
+
+function downsampleFloat2x(src: Float32Array, w: number, h: number): { data: Float32Array; dw: number; dh: number } {
+  const dw = Math.max(1, (w + 1) >> 1);
+  const dh = Math.max(1, (h + 1) >> 1);
+  const out = new Float32Array(dw * dh);
+  const wm1 = w - 1;
+  const hm1 = h - 1;
+  for (let dy = 0; dy < dh; dy++) {
+    const sy0 = dy << 1;
+    const sy1 = sy0 + 1 <= hm1 ? sy0 + 1 : hm1;
+    const r0 = sy0 * w;
+    const r1 = sy1 * w;
+    const dstRow = dy * dw;
+    for (let dx = 0; dx < dw; dx++) {
+      const sx0 = dx << 1;
+      const sx1 = sx0 + 1 <= wm1 ? sx0 + 1 : wm1;
+      out[dstRow + dx] = (src[r0 + sx0] + src[r0 + sx1] + src[r1 + sx0] + src[r1 + sx1]) * 0.25;
+    }
+  }
+  return { data: out, dw, dh };
+}
+
+function upsampleFloatBilinear(src: Float32Array, dw: number, dh: number, w: number, h: number): Float32Array {
+  const out = new Float32Array(w * h);
+  const xMax = dw - 1;
+  const yMax = dh - 1;
+  for (let y = 0; y < h; y++) {
+    const fy = y * 0.5;
+    const y0 = fy | 0;
+    const y1 = y0 < yMax ? y0 + 1 : yMax;
+    const wy = fy - y0;
+    const invWy = 1 - wy;
+    const sRow0 = y0 * dw;
+    const sRow1 = y1 * dw;
+    const dRow = y * w;
+    for (let x = 0; x < w; x++) {
+      const fx = x * 0.5;
+      const x0 = fx | 0;
+      const x1 = x0 < xMax ? x0 + 1 : xMax;
+      const wx = fx - x0;
+      const top = src[sRow0 + x0] * (1 - wx) + src[sRow0 + x1] * wx;
+      const bot = src[sRow1 + x0] * (1 - wx) + src[sRow1 + x1] * wx;
+      out[dRow + x] = top * invWy + bot * wy;
+    }
+  }
+  return out;
+}
+
+function boxBlurFloat(
+  src: Float32Array,
+  w: number,
+  h: number,
+  radius: number,
+  passes = 2,
+  fastPreview = false
+): Float32Array {
+  const r = Math.max(0, Math.round(radius));
+  if (r === 0) return new Float32Array(src);
+  const effPasses = fastPreview ? 1 : passes;
+  const downsampleMinR = fastPreview ? 4 : 8;
+  if (r >= downsampleMinR && w >= 64 && h >= 64) {
+    const { data: small, dw, dh } = downsampleFloat2x(src, w, h);
+    const blurredSmall = boxBlurFloatCore(small, dw, dh, Math.max(1, r * 0.5), effPasses);
+    return upsampleFloatBilinear(blurredSmall, dw, dh, w, h);
+  }
+  return boxBlurFloatCore(src, w, h, r, effPasses);
 }
 
 // Fast O(W*H) 2-pass 3-4 Chamfer Euclidean distance transform for smooth circular strokes, glows, spreads, and chokes
@@ -768,8 +877,18 @@ export function applyLayerStylesToBuffer(
     underlyingBuf?: PixelBuffer;
     layerMask?: PixelBuffer;
     layerMaskEnabled?: boolean;
+    /** Optional doc-space rect represented by srcLayerBuf when srcLayerBuf is a tight cached box */
+    bufDocOffsetX?: number;
+    bufDocOffsetY?: number;
+    bufDocWidth?: number;
+    bufDocHeight?: number;
+    docWidth?: number;
+    docHeight?: number;
+    /** Enables single-pass downscaled blur during live interactive slider dragging. */
+    fastPreview?: boolean;
   } = {}
 ): PixelBuffer {
+  const fastPreview = Boolean(options.fastPreview);
   const w = srcLayerBuf.width;
   const h = srcLayerBuf.height;
   const sData = srcLayerBuf.data;
@@ -782,6 +901,33 @@ export function applyLayerStylesToBuffer(
     return { width: w, height: h, data: new Uint8ClampedArray(sData) };
   }
 
+  const sampleMaskAlpha = (x: number, y: number): number => {
+    const m = options.layerMask;
+    if (!m || m.width <= 0 || m.height <= 0) return 1;
+    let mx: number;
+    let my: number;
+    if (
+      options.docWidth &&
+      options.docHeight &&
+      options.bufDocWidth &&
+      options.bufDocHeight &&
+      options.docWidth > 0 &&
+      options.docHeight > 0
+    ) {
+      const docX = (options.bufDocOffsetX ?? 0) + (x / Math.max(1, w)) * options.bufDocWidth;
+      const docY = (options.bufDocOffsetY ?? 0) + (y / Math.max(1, h)) * options.bufDocHeight;
+      mx = Math.max(0, Math.min(m.width - 1, Math.floor((docX / options.docWidth) * m.width)));
+      my = Math.max(0, Math.min(m.height - 1, Math.floor((docY / options.docHeight) * m.height)));
+    } else if (m.width === w && m.height === h) {
+      mx = x;
+      my = y;
+    } else {
+      mx = Math.max(0, Math.min(m.width - 1, Math.floor((x / Math.max(1, w)) * m.width)));
+      my = Math.max(0, Math.min(m.height - 1, Math.floor((y / Math.max(1, h)) * m.height)));
+    }
+    return m.data[(my * m.width + mx) * 4] / 255;
+  };
+
   // Build masked alpha & tight bounding box for O(activeArea) speed
   const maskBeforeEffects = Boolean(options.layerMask && options.layerMaskEnabled !== false && !bo.layerMaskHidesEffects);
   const maskAfterEffects = Boolean(options.layerMask && options.layerMaskEnabled !== false && bo.layerMaskHidesEffects);
@@ -793,9 +939,7 @@ export function applyLayerStylesToBuffer(
       const p = y * w + x;
       let a = sData[p * 4 + 3] / 255;
       if (maskBeforeEffects && options.layerMask) {
-        const mx = Math.min(options.layerMask.width - 1, x);
-        const my = Math.min(options.layerMask.height - 1, y);
-        a *= options.layerMask.data[(my * options.layerMask.width + mx) * 4] / 255;
+        a *= sampleMaskAlpha(x, y);
       }
       fullAlpha[p] = a;
       if (a > 0.005) {
@@ -844,7 +988,7 @@ export function applyLayerStylesToBuffer(
     const spread = Math.max(0, Math.min(95, ds.spread ?? 0)) / 100;
     const radius = Math.max(0, ds.size ?? ds.blur ?? 12);
     const dilated = spread > 0 ? computeDistanceRing(alphaSub, rw, rh, Math.max(1, radius * spread * 0.45), true) : alphaSub;
-    const blurred = boxBlurFloat(dilated, rw, rh, Math.max(0, radius * 0.5), 2);
+    const blurred = boxBlurFloat(dilated, rw, rh, Math.max(0, radius * 0.5), 2, fastPreview);
     const rgb = hexToRgb(ds.color);
     const op = Math.max(0, Math.min(1, ds.opacity / 100));
 
@@ -870,7 +1014,7 @@ export function applyLayerStylesToBuffer(
     const radius = Math.max(1, og.size ?? og.blur ?? 16);
     const spread = Math.max(0, Math.min(95, og.spread ?? 0)) / 100;
     const dilated = spread > 0 ? computeDistanceRing(alphaSub, rw, rh, Math.max(1, radius * spread * 0.5), true) : alphaSub;
-    const blurred = boxBlurFloat(dilated, rw, rh, radius * 0.55, 2);
+    const blurred = boxBlurFloat(dilated, rw, rh, radius * 0.55, 2, fastPreview);
     const rgb = hexToRgb(og.color);
     const op = Math.max(0, Math.min(1, og.opacity / 100));
     const noiseAmt = (og.noise ?? 0) / 100;
@@ -993,7 +1137,7 @@ export function applyLayerStylesToBuffer(
   // 4d. Satin
   if (st.satin.enabled) {
     const sat = st.satin;
-    const blurred = boxBlurFloat(alphaSub, rw, rh, Math.max(1, sat.size * 0.45), 2);
+    const blurred = boxBlurFloat(alphaSub, rw, rh, Math.max(1, sat.size * 0.45), 2, fastPreview);
     const rad = (sat.angle * Math.PI) / 180;
     const dx = Math.round(Math.cos(rad) * sat.distance);
     const dy = Math.round(Math.sin(rad) * sat.distance);
@@ -1016,7 +1160,7 @@ export function applyLayerStylesToBuffer(
   // 4e. Inner Glow
   if (st.innerGlow.enabled) {
     const ig = st.innerGlow;
-    const blurred = boxBlurFloat(alphaSub, rw, rh, Math.max(1, ig.size * 0.5), 2);
+    const blurred = boxBlurFloat(alphaSub, rw, rh, Math.max(1, ig.size * 0.5), 2, fastPreview);
     const rgb = hexToRgb(ig.color);
     const op = Math.max(0, Math.min(1, ig.opacity / 100));
     const choke = Math.max(0, Math.min(0.95, ig.choke / 100));
@@ -1044,7 +1188,7 @@ export function applyLayerStylesToBuffer(
     const dx = Math.round(Math.cos(rad) * is.distance);
     const dy = Math.round(Math.sin(rad) * is.distance);
     const radius = Math.max(1, (is.size ?? is.blur ?? 10) * 0.45);
-    const blurredInv = boxBlurFloat(invAlpha, rw, rh, radius, 2);
+    const blurredInv = boxBlurFloat(invAlpha, rw, rh, radius, 2, fastPreview);
     const rgb = hexToRgb(is.color);
     const op = Math.max(0, Math.min(1, is.opacity / 100));
     const choke = Math.max(0, Math.min(0.95, (is.choke ?? 0) / 100));
@@ -1066,7 +1210,7 @@ export function applyLayerStylesToBuffer(
   if (st.bevelEmboss.enabled) {
     const bev = st.bevelEmboss;
     const bRadius = Math.max(1, bev.size * 0.5 + bev.soften * 0.35);
-    const heightMap = boxBlurFloat(alphaSub, rw, rh, bRadius, bev.technique === 'chisel-hard' ? 1 : 2);
+    const heightMap = boxBlurFloat(alphaSub, rw, rh, bRadius, bev.technique === 'chisel-hard' ? 1 : 2, fastPreview);
     const lightRad = (bev.angle * Math.PI) / 180;
     const altRad = (bev.altitude * Math.PI) / 180;
     const lx = Math.cos(lightRad) * Math.cos(altRad);
@@ -1213,12 +1357,9 @@ export function applyLayerStylesToBuffer(
 
   // 6. Optional Layer Mask applied AFTER effects (when Layer Mask Hides Effects is checked)
   if (maskAfterEffects && options.layerMask) {
-    const m = options.layerMask;
     for (let y = ry0; y <= ry1; y++) {
-      const my = Math.min(m.height - 1, y);
       for (let x = rx0; x <= rx1; x++) {
-        const mx = Math.min(m.width - 1, x);
-        const mv = m.data[(my * m.width + mx) * 4] / 255;
+        const mv = sampleMaskAlpha(x, y);
         const idx = (y * w + x) * 4;
         outData[idx + 3] = clampByte(outData[idx + 3] * mv);
       }
@@ -1230,7 +1371,8 @@ export function applyLayerStylesToBuffer(
     bo.thisLayerMin > 0 || bo.thisLayerMax < 255 || bo.underlyingMin > 0 || bo.underlyingMax < 255;
   if (useBlendIf) {
     const ch = bo.blendIfChannel;
-    const uData = options.underlyingBuf?.data;
+    const uBuf = options.underlyingBuf;
+    const uData = uBuf?.data;
     const channelVal = (arr: Uint8ClampedArray, idx: number) => {
       if (ch === 'red') return arr[idx];
       if (ch === 'green') return arr[idx + 1];
@@ -1238,6 +1380,7 @@ export function applyLayerStylesToBuffer(
       return 0.299 * arr[idx] + 0.587 * arr[idx + 1] + 0.114 * arr[idx + 2];
     };
     for (let y = ry0; y <= ry1; y++) {
+      const uy = uBuf ? Math.max(0, Math.min(uBuf.height - 1, Math.floor((y / Math.max(1, h)) * uBuf.height))) : 0;
       for (let x = rx0; x <= rx1; x++) {
         const idx = (y * w + x) * 4;
         if (outData[idx + 3] === 0) continue;
@@ -1246,10 +1389,14 @@ export function applyLayerStylesToBuffer(
           outData[idx + 3] = 0;
           continue;
         }
-        if (uData && uData[idx + 3] > 0) {
-          const uv = channelVal(uData, idx);
-          if (uv < bo.underlyingMin || uv > bo.underlyingMax) {
-            outData[idx + 3] = 0;
+        if (uBuf && uData) {
+          const ux = Math.max(0, Math.min(uBuf.width - 1, Math.floor((x / Math.max(1, w)) * uBuf.width)));
+          const uIdx = (uy * uBuf.width + ux) * 4;
+          if (uData[uIdx + 3] > 0) {
+            const uv = channelVal(uData, uIdx);
+            if (uv < bo.underlyingMin || uv > bo.underlyingMax) {
+              outData[idx + 3] = 0;
+            }
           }
         }
       }
@@ -1259,28 +1406,21 @@ export function applyLayerStylesToBuffer(
   return { width: w, height: h, data: outData };
 }
 
-/**
- * Renders the authentic Photoshop Layer Style preview box (the glowing beveled blue-white square or layer miniature)
- */
-export function renderLayerStyleSampleCanvas(
-  styles: LayerStyles,
-  canvas: HTMLCanvasElement,
-  layerBlendOpacity: { blendMode?: BlendMode; opacity?: number; fillOpacity?: number } = {}
-): void {
-  const w = canvas.width;
-  const h = canvas.height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+const _sampleCache = new Map<
+  string,
+  { srcData: Uint8ClampedArray; underlyingBuf: PixelBuffer }
+>();
+let _sampleScratchCanvas: HTMLCanvasElement | null = null;
+let _sampleScratchImageData: ImageData | null = null;
 
-  // Classic dark neutral Photoshop preview backdrop
-  ctx.fillStyle = '#262626';
-  ctx.fillRect(0, 0, w, h);
+function getCachedSampleBase(w: number, h: number): { srcData: Uint8ClampedArray; underlyingBuf: PixelBuffer } {
+  const key = `${w}x${h}`;
+  const hit = _sampleCache.get(key);
+  if (hit) return hit;
 
-  // Sample square with blue/white classic Photoshop gradient base
   const boxSize = Math.round(Math.min(w, h) * 0.56);
   const bx = Math.round((w - boxSize) / 2);
   const by = Math.round((h - boxSize) / 2);
-
   const sampleCanvas = document.createElement('canvas');
   sampleCanvas.width = w;
   sampleCanvas.height = h;
@@ -1294,37 +1434,72 @@ export function renderLayerStyleSampleCanvas(
   sCtx.beginPath();
   sCtx.roundRect(bx, by, boxSize, boxSize, 4);
   sCtx.fill();
+  const srcData = new Uint8ClampedArray(sCtx.getImageData(0, 0, w, h).data);
+  sampleCanvas.width = 0;
+  sampleCanvas.height = 0;
 
-  const srcImg = sCtx.getImageData(0, 0, w, h);
-  const underlyingBuf: PixelBuffer = {
-    width: w,
-    height: h,
-    data: new Uint8ClampedArray(w * h * 4),
-  };
-  for (let i = 0; i < underlyingBuf.data.length; i += 4) {
-    underlyingBuf.data[i] = 38;
-    underlyingBuf.data[i + 1] = 38;
-    underlyingBuf.data[i + 2] = 38;
-    underlyingBuf.data[i + 3] = 255;
+  const underlyingData = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < underlyingData.length; i += 4) {
+    underlyingData[i] = 38;
+    underlyingData[i + 1] = 38;
+    underlyingData[i + 2] = 38;
+    underlyingData[i + 3] = 255;
   }
+  const entry = { srcData, underlyingBuf: { width: w, height: h, data: underlyingData } };
+  if (_sampleCache.size >= 8) {
+    const firstKey = _sampleCache.keys().next().value;
+    if (firstKey !== undefined) _sampleCache.delete(firstKey);
+  }
+  _sampleCache.set(key, entry);
+  return entry;
+}
 
+/**
+ * Renders the authentic Photoshop Layer Style preview box (the glowing beveled blue-white square or layer miniature)
+ * using cached base buffers and a single reusable scratch canvas to avoid GC churn during slider drags.
+ */
+export function renderLayerStyleSampleCanvas(
+  styles: LayerStyles,
+  canvas: HTMLCanvasElement,
+  layerBlendOpacity: { blendMode?: BlendMode; opacity?: number; fillOpacity?: number; fastPreview?: boolean } = {}
+): void {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w <= 0 || h <= 0) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.fillStyle = '#262626';
+  ctx.fillRect(0, 0, w, h);
+
+  const base = getCachedSampleBase(w, h);
   const styled = applyLayerStylesToBuffer(
-    { width: w, height: h, data: srcImg.data },
+    { width: w, height: h, data: base.srcData },
     styles,
     {
       fillOpacity: layerBlendOpacity.fillOpacity ?? 100,
-      underlyingBuf,
+      underlyingBuf: base.underlyingBuf,
+      fastPreview: layerBlendOpacity.fastPreview,
     }
   );
 
-  const tmp = document.createElement('canvas');
-  tmp.width = w;
-  tmp.height = h;
-  tmp.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(styled.data), w, h), 0, 0);
+  if (!_sampleScratchCanvas) _sampleScratchCanvas = document.createElement('canvas');
+  if (_sampleScratchCanvas.width !== w || _sampleScratchCanvas.height !== h) {
+    _sampleScratchCanvas.width = w;
+    _sampleScratchCanvas.height = h;
+    _sampleScratchImageData = null;
+  }
+  const tCtx = _sampleScratchCanvas.getContext('2d');
+  if (!tCtx) return;
+  if (!_sampleScratchImageData || _sampleScratchImageData.width !== w || _sampleScratchImageData.height !== h) {
+    _sampleScratchImageData = tCtx.createImageData(w, h);
+  }
+  _sampleScratchImageData.data.set(styled.data);
+  tCtx.putImageData(_sampleScratchImageData, 0, 0);
 
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, (layerBlendOpacity.opacity ?? 100) / 100));
-  ctx.drawImage(tmp, 0, 0);
+  ctx.drawImage(_sampleScratchCanvas, 0, 0);
   ctx.restore();
 }
 

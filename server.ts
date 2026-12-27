@@ -24,8 +24,27 @@ import {
   ServerExportFormat,
   writeExportSessionBand,
 } from "./server/exportSessions";
+import { requireAuth, type AuthRequest } from "./src/middleware/auth.ts";
+import { isCloudSqlConfigured } from "./src/db/index.ts";
+import {
+  deleteProjectForUid,
+  getAdminOverview,
+  getOrCreateUser,
+  getUserPreferencesByUid,
+  listProcessingJobsForUid,
+  listProjectHistoryForUid,
+  listProjectsForUid,
+  listStorageAssetsForUid,
+  logAdminAuditEvent,
+  recordProcessingJob,
+  recordStorageAsset,
+  upsertProjectMetadata,
+  upsertUserPreferences,
+} from "./src/db/repository.ts";
 
 dotenv.config();
+
+const ADMIN_EMAIL = "dip47068@gmail.com";
 
 // Load non-secret Firebase project identifiers cleanly (no private keys or service accounts)
 let publicFirebaseMeta: {
@@ -212,6 +231,16 @@ app.get("/api/cloud/status", rateLimit(180), (req, res) => {
         storageNote:
           "Server-side chunked object storage is active right now within free-tier quota. Firebase Cloud Storage bucket is listed in config; verify Spark/Blaze eligibility in Firebase Console before switching.",
       },
+      cloudSql: {
+        configured: isCloudSqlConfigured(),
+        instanceName: "ai-studio-2a6afdfd",
+        region: "asia-south1",
+        projectId: publicFirebaseMeta.projectId,
+        dialect: "postgresql",
+        orm: "drizzle-orm",
+        tablesProvisioned: true,
+        connectionMode: isCloudSqlConfigured() ? "unix-socket-sql-params" : "awaiting-runtime-env",
+      },
       gpu: {
         cloudGpuAvailable: queue.gpuWorkerConfigured,
         provider: queue.gpuWorkerConfigured ? "external-worker-url" : "none",
@@ -269,7 +298,8 @@ app.get("/api/cloud/status", rateLimit(180), (req, res) => {
       remoteCpuProcessing: true,
       remoteGpuWorker: queue.gpuWorkerConfigured,
       redisQueue: queue.redisConfigured,
-      postgresDb: queue.postgresConfigured,
+      postgresDb: isCloudSqlConfigured(),
+      cloudSqlInstance: isCloudSqlConfigured() ? "ai-studio-2a6afdfd (asia-south1)" : "not-configured",
       sharpNative: queue.sharpInstalled,
       notes: [
         queue.gpuWorkerConfigured
@@ -893,6 +923,261 @@ app.post("/api/ai/pixel-studio", async (req, res) => {
   });
 });
 
+// ---- Authenticated Cloud SQL (PostgreSQL) Metadata & Persistence API ----
+app.get("/api/db/status", (_req, res) => {
+  res.json({
+    ok: true,
+    configured: isCloudSqlConfigured(),
+    instance: "ai-studio-2a6afdfd",
+    region: "asia-south1",
+    dialect: "postgresql",
+  });
+});
+
+app.get("/api/db/me", requireAuth, async (req: AuthRequest, res) => {
+  if (!isCloudSqlConfigured()) {
+    res.status(503).json({ error: "DB_NOT_CONFIGURED", message: "Cloud SQL runtime parameters are not configured yet." });
+    return;
+  }
+  try {
+    const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? "", req.user!.name ?? "");
+    const prefs = await getUserPreferencesByUid(req.user!.uid);
+    res.json({ user, preferences: prefs });
+  } catch (error) {
+    console.error("Failed to sync user profile:", error);
+    res.status(500).json({ error: error instanceof Error ? error.message : "Database query failed." });
+  }
+});
+
+app.get("/api/db/preferences", requireAuth, async (req: AuthRequest, res) => {
+  if (!isCloudSqlConfigured()) {
+    res.status(503).json({ error: "DB_NOT_CONFIGURED", message: "Cloud SQL runtime parameters are not configured yet." });
+    return;
+  }
+  try {
+    const prefs = await getUserPreferencesByUid(req.user!.uid);
+    res.json({ preferences: prefs });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Database query failed." });
+  }
+});
+
+app.put("/api/db/preferences", requireAuth, async (req: AuthRequest, res) => {
+  if (!isCloudSqlConfigured()) {
+    res.status(503).json({ error: "DB_NOT_CONFIGURED", message: "Cloud SQL runtime parameters are not configured yet." });
+    return;
+  }
+  try {
+    const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? "", req.user!.name ?? "");
+    const body = req.body as {
+      performanceMode?: string;
+      theme?: string;
+      autosaveIntervalSec?: number;
+      preferencesJson?: Record<string, unknown>;
+    };
+    const saved = await upsertUserPreferences(user.id, {
+      performanceMode: body?.performanceMode,
+      theme: body?.theme,
+      autosaveIntervalSec: body?.autosaveIntervalSec,
+      preferencesJson: body?.preferencesJson && typeof body.preferencesJson === "object" && !Array.isArray(body.preferencesJson)
+        ? body.preferencesJson
+        : {},
+    });
+    res.json({ preferences: saved });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Database query failed." });
+  }
+});
+
+app.get("/api/db/projects", requireAuth, async (req: AuthRequest, res) => {
+  if (!isCloudSqlConfigured()) {
+    res.status(503).json({ error: "DB_NOT_CONFIGURED", message: "Cloud SQL runtime parameters are not configured yet." });
+    return;
+  }
+  try {
+    const rows = await listProjectsForUid(req.user!.uid);
+    res.json({ projects: rows });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Database query failed." });
+  }
+});
+
+app.post("/api/db/projects", requireAuth, async (req: AuthRequest, res) => {
+  if (!isCloudSqlConfigured()) {
+    res.status(503).json({ error: "DB_NOT_CONFIGURED", message: "Cloud SQL runtime parameters are not configured yet." });
+    return;
+  }
+  try {
+    const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? "", req.user!.name ?? "");
+    const body = req.body as {
+      projectKey?: string;
+      name?: string;
+      width?: number;
+      height?: number;
+      dpi?: number;
+      colorMode?: string;
+      version?: number;
+      sizeBytes?: number;
+      checksum?: string;
+      thumbnailAssetId?: string | null;
+      summary?: string;
+      layers?: Array<{
+        id: string;
+        name: string;
+        type: string;
+        visible: boolean;
+        opacity: number;
+        fillOpacity: number;
+        blendMode: string;
+        parentId?: string | null;
+        transform?: Record<string, unknown>;
+        pixelAssetId?: string | null;
+        maskAssetId?: string | null;
+      }>;
+    };
+    const projectKey = String(body?.projectKey || "").trim();
+    if (!/^[a-zA-Z0-9_-]{3,80}$/.test(projectKey)) {
+      res.status(400).json({ error: "INVALID_PROJECT_KEY", message: "Invalid projectKey format." });
+      return;
+    }
+    const saved = await upsertProjectMetadata(user.id, {
+      projectKey,
+      name: String(body?.name || "Untitled Project"),
+      width: Number(body?.width) || 1920,
+      height: Number(body?.height) || 1080,
+      dpi: Number(body?.dpi) || 72,
+      colorMode: String(body?.colorMode || "RGB"),
+      version: Number(body?.version) || 1,
+      sizeBytes: Number(body?.sizeBytes) || 0,
+      checksum: String(body?.checksum || ""),
+      thumbnailAssetId: body?.thumbnailAssetId ?? null,
+      summary: body?.summary,
+      layers: Array.isArray(body?.layers) ? body.layers : undefined,
+    });
+    res.status(201).json({ project: saved });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Database query failed." });
+  }
+});
+
+app.delete("/api/db/projects/:key", requireAuth, async (req: AuthRequest, res) => {
+  if (!isCloudSqlConfigured()) {
+    res.status(503).json({ error: "DB_NOT_CONFIGURED", message: "Cloud SQL runtime parameters are not configured yet." });
+    return;
+  }
+  try {
+    const ok = await deleteProjectForUid(req.user!.uid, String(req.params.key || ""));
+    if (!ok) {
+      res.status(404).json({ error: "PROJECT_NOT_FOUND", message: "Project not found." });
+      return;
+    }
+    res.json({ deleted: true });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Database query failed." });
+  }
+});
+
+app.get("/api/db/projects/:key/history", requireAuth, async (req: AuthRequest, res) => {
+  if (!isCloudSqlConfigured()) {
+    res.status(503).json({ error: "DB_NOT_CONFIGURED", message: "Cloud SQL runtime parameters are not configured yet." });
+    return;
+  }
+  try {
+    const rows = await listProjectHistoryForUid(req.user!.uid, String(req.params.key || ""));
+    res.json({ history: rows });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Database query failed." });
+  }
+});
+
+app.get("/api/db/assets", requireAuth, async (req: AuthRequest, res) => {
+  if (!isCloudSqlConfigured()) {
+    res.status(503).json({ error: "DB_NOT_CONFIGURED", message: "Cloud SQL runtime parameters are not configured yet." });
+    return;
+  }
+  try {
+    const rows = await listStorageAssetsForUid(req.user!.uid);
+    res.json({ assets: rows });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Database query failed." });
+  }
+});
+
+app.post("/api/db/assets", requireAuth, async (req: AuthRequest, res) => {
+  if (!isCloudSqlConfigured()) {
+    res.status(503).json({ error: "DB_NOT_CONFIGURED", message: "Cloud SQL runtime parameters are not configured yet." });
+    return;
+  }
+  try {
+    const user = await getOrCreateUser(req.user!.uid, req.user!.email ?? "", req.user!.name ?? "");
+    const body = req.body as {
+      assetKey?: string;
+      name?: string;
+      mimeType?: string;
+      namespace?: string;
+      sizeBytes?: number;
+      width?: number;
+      height?: number;
+      checksum?: string;
+      storageBackend?: string;
+      storagePath?: string;
+    };
+    const assetKey = String(body?.assetKey || "").trim();
+    if (!/^[a-zA-Z0-9_-]{3,80}$/.test(assetKey)) {
+      res.status(400).json({ error: "INVALID_ASSET_KEY", message: "Invalid assetKey format." });
+      return;
+    }
+    const saved = await recordStorageAsset(user.id, {
+      assetKey,
+      name: String(body?.name || "asset.bin"),
+      mimeType: String(body?.mimeType || "application/octet-stream"),
+      namespace: body?.namespace,
+      sizeBytes: Number(body?.sizeBytes) || 0,
+      width: body?.width,
+      height: body?.height,
+      checksum: String(body?.checksum || ""),
+      storageBackend: String(body?.storageBackend || "local-disk-chunked"),
+      storagePath: String(body?.storagePath || ""),
+    });
+    res.status(201).json({ asset: saved });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Database query failed." });
+  }
+});
+
+app.get("/api/db/jobs", requireAuth, async (req: AuthRequest, res) => {
+  if (!isCloudSqlConfigured()) {
+    res.status(503).json({ error: "DB_NOT_CONFIGURED", message: "Cloud SQL runtime parameters are not configured yet." });
+    return;
+  }
+  try {
+    const rows = await listProcessingJobsForUid(req.user!.uid);
+    res.json({ jobs: rows });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Database query failed." });
+  }
+});
+
+app.get("/api/db/admin/overview", requireAuth, async (req: AuthRequest, res) => {
+  const email = (req.user!.email || "").toLowerCase();
+  const isVerifiedAdmin = Boolean(req.user!.email_verified) && email === ADMIN_EMAIL.toLowerCase();
+  if (!isVerifiedAdmin) {
+    res.status(403).json({ error: "FORBIDDEN", message: "Administrator access required." });
+    return;
+  }
+  if (!isCloudSqlConfigured()) {
+    res.status(503).json({ error: "DB_NOT_CONFIGURED", message: "Cloud SQL runtime parameters are not configured yet." });
+    return;
+  }
+  try {
+    const overview = await getAdminOverview();
+    void logAdminAuditEvent(req.user!.uid, "VIEW_ADMIN_OVERVIEW", "system", "overview");
+    res.json({ ok: true, overview });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : "Database query failed." });
+  }
+});
+
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
@@ -914,6 +1199,21 @@ async function startServer() {
   cloudSyncRef = cloudSync;
   processingQueue.setEventListener((job) => {
     cloudSync.broadcastJobEvent(job);
+    if (isCloudSqlConfigured()) {
+      void recordProcessingJob({
+        jobKey: job.id,
+        jobType: job.type,
+        priority: job.priority,
+        status: job.status,
+        backend: process.env.REDIS_URL?.trim() ? "redis-configured" : "in-process",
+        progress: job.progress,
+        attempts: job.attempts,
+        maxAttempts: job.maxAttempts,
+        durationMs: job.durationMs,
+        errorMessage: job.error,
+        resultMetaJson: job.result ? { keys: Object.keys(job.result) } : {},
+      });
+    }
   });
 
   httpServer.listen(PORT, "0.0.0.0", () => {

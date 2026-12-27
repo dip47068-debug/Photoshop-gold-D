@@ -195,6 +195,8 @@ const bufferContentBoundsCache = new WeakMap<
   { version: number; bounds: { x: number; y: number; width: number; height: number } | null }
 >();
 let _textMeasureCanvas: HTMLCanvasElement | null = null;
+export type LayerCachePriority = 'high' | 'medium' | 'low';
+
 interface CachedLayerCanvasEntry {
   sig: string;
   canvas: HTMLCanvasElement;
@@ -206,6 +208,7 @@ interface CachedLayerCanvasEntry {
   translateCached: boolean;
   bytes: number;
   lastUsed: number;
+  priority: LayerCachePriority;
 }
 const styledLayerCanvasCache = new Map<string, CachedLayerCanvasEntry>();
 let styledLayerCacheBytes = 0;
@@ -216,6 +219,16 @@ const vectorMaskAlphaCanvasCache = new Map<string, HTMLCanvasElement>();
 const objIdentityMap = new WeakMap<object, number>();
 let nextObjIdentityId = 1;
 let _scratchLayerCanvas: HTMLCanvasElement | null = null;
+
+function priorityRank(p: LayerCachePriority): number {
+  return p === 'low' ? 0 : p === 'medium' ? 1 : 2;
+}
+
+function resolveLayerCachePriority(doc: DocumentState, layer: Layer): LayerCachePriority {
+  if (!layer.visible) return 'low';
+  if (layer.id === doc.activeLayerId) return 'high';
+  return 'medium';
+}
 
 function setStyledCacheEntry(layerId: string, entry: CachedLayerCanvasEntry): void {
   const prev = styledLayerCanvasCache.get(layerId);
@@ -233,25 +246,73 @@ function setStyledCacheEntry(layerId: string, entry: CachedLayerCanvasEntry): vo
     styledLayerCanvasCache.size > 1 &&
     (styledLayerCanvasCache.size > maxEntries || styledLayerCacheBytes > maxBytes)
   ) {
-    // Evict least-recently-used entry instead of wiping the whole cache
-    let oldestKey: string | null = null;
-    let oldestTick = Infinity;
+    // 3-tier priority eviction: evict low (hidden/unused) -> medium (nearby/visible) -> high (active)
+    let victimKey: string | null = null;
+    let victimRank = Infinity;
+    let victimTick = Infinity;
     for (const [k, v] of styledLayerCanvasCache.entries()) {
-      if (k !== layerId && v.lastUsed < oldestTick) {
-        oldestTick = v.lastUsed;
-        oldestKey = k;
+      if (k === layerId) continue;
+      const r = priorityRank(v.priority);
+      if (r < victimRank || (r === victimRank && v.lastUsed < victimTick)) {
+        victimRank = r;
+        victimTick = v.lastUsed;
+        victimKey = k;
       }
     }
-    if (!oldestKey) break;
-    const evicted = styledLayerCanvasCache.get(oldestKey);
+    if (!victimKey) break;
+    const evicted = styledLayerCanvasCache.get(victimKey);
     if (evicted) {
       styledLayerCacheBytes = Math.max(0, styledLayerCacheBytes - evicted.bytes);
       evicted.canvas.width = 0;
       evicted.canvas.height = 0;
     }
-    styledLayerCanvasCache.delete(oldestKey);
+    styledLayerCanvasCache.delete(victimKey);
   }
   perfMetrics.recordCacheStats(styledLayerCanvasCache.size, styledLayerCacheBytes);
+}
+
+/**
+ * Evicts low-priority (hidden/unused) layer caches first without touching active visible layers.
+ * Used by the anti-freeze watchdog and soft memory pressure relief.
+ */
+export function evictLowPriorityLayerCaches(): number {
+  let freed = 0;
+  const toDelete: string[] = [];
+  for (const [k, v] of styledLayerCanvasCache.entries()) {
+    if (v.priority === 'low') toDelete.push(k);
+  }
+  for (const k of toDelete) {
+    const entry = styledLayerCanvasCache.get(k);
+    if (entry) {
+      freed += entry.bytes;
+      styledLayerCacheBytes = Math.max(0, styledLayerCacheBytes - entry.bytes);
+      entry.canvas.width = 0;
+      entry.canvas.height = 0;
+    }
+    styledLayerCanvasCache.delete(k);
+  }
+  // If no low-priority entries exist and cache is still heavy, trim oldest medium-priority entries down to 50% budget
+  if (freed === 0) {
+    const snap = perfMetrics.getSnapshot();
+    const softBytes = snap.budget.maxCacheBytesMb * 1024 * 1024 * 0.5;
+    if (styledLayerCacheBytes > softBytes) {
+      const mediums = Array.from(styledLayerCanvasCache.entries())
+        .filter(([, v]) => v.priority === 'medium')
+        .sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+      for (const [k, v] of mediums) {
+        if (styledLayerCacheBytes <= softBytes) break;
+        freed += v.bytes;
+        styledLayerCacheBytes = Math.max(0, styledLayerCacheBytes - v.bytes);
+        v.canvas.width = 0;
+        v.canvas.height = 0;
+        styledLayerCanvasCache.delete(k);
+      }
+    }
+  }
+  if (freed > 0) {
+    perfMetrics.recordCacheStats(styledLayerCanvasCache.size, styledLayerCacheBytes);
+  }
+  return freed;
 }
 
 export function clearCompositorCaches(): number {
@@ -315,6 +376,7 @@ export function clearCompositorCaches(): number {
 }
 
 perfMetrics.registerCleanupHook(clearCompositorCaches);
+perfMetrics.registerLowPriorityCleanupHook(evictLowPriorityLayerCaches);
 
 function getObjectIdentityId(obj: object | undefined | null): number {
   if (!obj) return 0;
@@ -351,6 +413,7 @@ export function markPixelBufferDirty(
 ): void {
   const prev = bufferVersionCache.get(buf) ?? 0;
   bufferVersionCache.set(buf, prev + 1);
+  bufferContentBoundsCache.delete(buf);
   const cached = bufferCanvasCache.get(buf);
   if (cached) {
     const dimChanged = cached.width !== buf.width || cached.height !== buf.height;
@@ -1817,12 +1880,13 @@ function computeUntranslatedLayerCanvasBox(
     pivotX = sh.width / 2;
     pivotY = sh.height / 2;
   } else if ((layer.type === 'pixel' || layer.type === 'smart') && layer.pixels) {
+    const logical = getLayerLogicalSize(layer) ?? { w: layer.pixels.width, h: layer.pixels.height };
     localX = 0;
     localY = 0;
-    localW = layer.pixels.width;
-    localH = layer.pixels.height;
-    pivotX = layer.pixels.width / 2;
-    pivotY = layer.pixels.height / 2;
+    localW = logical.w;
+    localH = logical.h;
+    pivotX = logical.w / 2;
+    pivotY = logical.h / 2;
   } else {
     return null;
   }
@@ -1884,6 +1948,13 @@ export function renderDocumentToCanvas(
     imageSmoothingEnabled?: boolean;
     useGpuColorMode?: boolean;
     previewScale?: number;
+    outSingleLayerCache?: {
+      canvas: HTMLCanvasElement;
+      drawOffsetX: number;
+      drawOffsetY: number;
+      boxScale: number;
+      translateCached: boolean;
+    } | null;
   } = {}
 ): void {
   const { width, height, layers } = doc;
@@ -2202,6 +2273,12 @@ export function renderDocumentToCanvas(
             underlyingBuf: underlyingImg ? { width: outW, height: outH, data: underlyingImg.data } : undefined,
             layerMask: layer.mask,
             layerMaskEnabled: layer.maskEnabled,
+            bufDocOffsetX: useTranslateCache ? layer.transform.x + offX : 0,
+            bufDocOffsetY: useTranslateCache ? layer.transform.y + offY : 0,
+            bufDocWidth: useTranslateCache ? docBoxW : width,
+            bufDocHeight: useTranslateCache ? docBoxH : height,
+            docWidth: width,
+            docHeight: height,
           }
         );
         lImg.data.set(styled.data);
@@ -2241,6 +2318,7 @@ export function renderDocumentToCanvas(
           translateCached: useTranslateCache,
           bytes: bufW * bufH * 4,
           lastUsed: styledCacheTick++,
+          priority: resolveLayerCachePriority(doc, layer),
         });
       }
       sourceToDraw = targetLayerCanvas;
@@ -2254,6 +2332,25 @@ export function renderDocumentToCanvas(
         drawY = 0;
         drawW = width;
         drawH = height;
+      }
+    }
+
+    if (options.outSingleLayerCache !== undefined && layers.length === 1) {
+      if (canUseLayerCache && useTranslateCache) {
+        const entry = styledLayerCanvasCache.get(layer.id);
+        if (entry && entry.translateCached && entry.canvas.width > 0 && entry.canvas.height > 0) {
+          options.outSingleLayerCache = {
+            canvas: entry.canvas,
+            drawOffsetX: entry.drawOffsetX,
+            drawOffsetY: entry.drawOffsetY,
+            boxScale: entry.boxScale || 1,
+            translateCached: true,
+          };
+        } else {
+          options.outSingleLayerCache = null;
+        }
+      } else {
+        options.outSingleLayerCache = null;
       }
     }
 
@@ -2478,11 +2575,13 @@ export function renderDocumentRegionToCanvas(
           translateCached: true,
           bytes: bufW * bufH * 4,
           lastUsed: styledCacheTick++,
+          priority: resolveLayerCachePriority(doc, layer),
         };
         setStyledCacheEntry(layer.id, cachedStyled);
       }
       if (cachedStyled && cachedStyled.sig === regSig && cachedStyled.translateCached && cachedStyled.canvas.width > 0) {
         cachedStyled.lastUsed = styledCacheTick++;
+        cachedStyled.priority = resolveLayerCachePriority(doc, layer);
         ctx.globalAlpha = Math.max(
           0,
           Math.min(1, useFullStyles ? (layer.opacity / 100) * parentOpacity : (layer.opacity / 100) * (layer.fillOpacity / 100) * parentOpacity)
@@ -2686,19 +2785,23 @@ export function prepareLayerDragCanvases(
 
   if (!_dragMovingCanvas) _dragMovingCanvas = document.createElement('canvas');
   const singleDoc: DocumentState = { ...doc, layers: [layer] };
-  renderDocumentToCanvas(singleDoc, _dragMovingCanvas, {
+  const singleOpts: Parameters<typeof renderDocumentToCanvas>[2] = {
     skipColorMode: true,
     previewScale: pScale,
     imageSmoothingQuality: pScale < 1 ? 'medium' : 'high',
-  });
-  const cached = styledLayerCanvasCache.get(layer.id);
-  if (cached && cached.translateCached && cached.canvas.width > 0 && cached.canvas.height > 0) {
-    movingCanvas = cached.canvas;
-    movingOffsetX = layer.transform.x + cached.drawOffsetX;
-    movingOffsetY = layer.transform.y + cached.drawOffsetY;
-    movingBaseScale = cached.boxScale || 1;
+    outSingleLayerCache: null,
+  };
+  renderDocumentToCanvas(singleDoc, _dragMovingCanvas, singleOpts);
+  const freshCached = singleOpts.outSingleLayerCache;
+  if (freshCached && freshCached.translateCached && freshCached.canvas.width > 0 && freshCached.canvas.height > 0) {
+    movingCanvas = freshCached.canvas;
+    movingOffsetX = layer.transform.x + freshCached.drawOffsetX;
+    movingOffsetY = layer.transform.y + freshCached.drawOffsetY;
+    movingBaseScale = freshCached.boxScale || 1;
   } else {
     movingCanvas = _dragMovingCanvas;
+    movingOffsetX = 0;
+    movingOffsetY = 0;
     movingBaseScale = _dragMovingCanvas.width / Math.max(1, doc.width);
   }
 

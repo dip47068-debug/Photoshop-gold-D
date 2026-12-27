@@ -91,6 +91,31 @@ const MAX_UPLOAD_BYTES = 64 * 1024 * 1024; // 64 MB per upload
 const MAX_ASSET_CHUNKS = 256;
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
 
+export const ALLOWED_ASSET_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/tiff',
+  'image/bmp',
+  'image/gif',
+  'image/vnd.adobe.photoshop',
+  'application/x-photoshop',
+  'application/photoshop',
+  'application/pdf',
+  'application/json',
+  'application/octet-stream',
+  'text/plain',
+]);
+
+export function validateAssetMimeType(raw: string | undefined): string {
+  const normalized = String(raw || 'application/octet-stream').trim().toLowerCase().split(';')[0].slice(0, 80);
+  if (!ALLOWED_ASSET_MIME_TYPES.has(normalized)) {
+    throw new Error(`Unsupported file type: ${normalized}`);
+  }
+  return normalized;
+}
+
 export const STORAGE_NAMESPACES = [
   'profiles',
   'projects',
@@ -522,7 +547,7 @@ export class CloudObjectStorage {
       id,
       ownerId,
       name: String(input.name || 'asset.bin').slice(0, 140),
-      mimeType: String(input.mimeType || 'application/octet-stream').slice(0, 80),
+      mimeType: validateAssetMimeType(input.mimeType),
       sizeBytes: input.data.length,
       width: input.width,
       height: input.height,
@@ -603,7 +628,7 @@ export class CloudObjectStorage {
       uploadId,
       ownerId,
       name: String(params.name || 'upload.bin').slice(0, 140),
-      mimeType: String(params.mimeType || 'application/octet-stream').slice(0, 80),
+      mimeType: validateAssetMimeType(params.mimeType),
       totalChunks,
       totalBytes,
       receivedChunks: new Set<number>(),

@@ -13,6 +13,7 @@ import {
   renderLayerStyleSampleCanvas,
 } from '../engine/layerStyles';
 import { loadLayerStylePresets, saveLayerStylePresets } from '../engine/storage';
+import { hexToRgb, hslToRgb, rgbToHex, rgbToHsl } from '../engine/color';
 import { DragGripIndicator, useDraggableDialog } from './FloatingWindow';
 
 const BLEND_MODES: BlendMode[] = [
@@ -363,23 +364,32 @@ export const LayerStyleModal: React.FC<LayerStyleModalProps> = ({
     });
   }, [pickedColorSignal, activeTab, activeGradientStop]);
 
-  // Render live sample thumbnail preview box on right
+  // Render live sample thumbnail preview box on right (rAF-coalesced to keep slider drags fluid)
   useEffect(() => {
-    if (previewBoxRef.current) {
-      renderLayerStyleSampleCanvas(styles, previewBoxRef.current, { blendMode, opacity, fillOpacity });
-    }
+    let rafId = 0;
+    rafId = window.requestAnimationFrame(() => {
+      if (previewBoxRef.current) {
+        renderLayerStyleSampleCanvas(styles, previewBoxRef.current, {
+          blendMode,
+          opacity,
+          fillOpacity,
+          fastPreview: true,
+        });
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
   }, [styles, blendMode, opacity, fillOpacity]);
 
-  // Sync live preview to the real document canvas when Preview checkbox is ticked
+  // Sync live preview to the real document canvas via rAF coalescing (cancels stale frames immediately)
+  const previewSeqRef = useRef(0);
   useEffect(() => {
     if (!previewCanvasEnabled || !onLivePreviewRef.current) return;
-    const key = JSON.stringify({ styles, blendMode, opacity, fillOpacity });
-    if (key === lastPreviewKeyRef.current) return;
-    const handle = window.setTimeout(() => {
-      lastPreviewKeyRef.current = key;
+    const seq = ++previewSeqRef.current;
+    const rafId = window.requestAnimationFrame(() => {
+      if (seq !== previewSeqRef.current) return;
       onLivePreviewRef.current?.({ styles, blendMode, opacity, fillOpacity });
-    }, 35);
-    return () => window.clearTimeout(handle);
+    });
+    return () => window.cancelAnimationFrame(rafId);
   }, [styles, blendMode, opacity, fillOpacity, previewCanvasEnabled]);
 
   const effectRows = useMemo(
@@ -1527,24 +1537,94 @@ export const LayerStyleModal: React.FC<LayerStyleModalProps> = ({
               </Fieldset>
             )}
 
-            {activeTab === 'color-overlay' && (
-              <Fieldset title="Color Overlay">
-                <BlendModeRow
-                  value={styles.colorOverlay.blendMode}
-                  onChange={(m) => setStyles((s) => ({ ...s, colorOverlay: { ...s.colorOverlay, enabled: true, blendMode: m } }))}
-                  color={styles.colorOverlay.color}
-                  onChangeColor={(c) => setStyles((s) => ({ ...s, colorOverlay: { ...s.colorOverlay, enabled: true, color: c } }))}
-                />
-                <SliderRow
-                  label="Opacity"
-                  value={styles.colorOverlay.opacity}
-                  min={0}
-                  max={100}
-                  unit="%"
-                  onChange={(v) => setStyles((s) => ({ ...s, colorOverlay: { ...s.colorOverlay, enabled: true, opacity: v } }))}
-                />
-              </Fieldset>
-            )}
+            {activeTab === 'color-overlay' && (() => {
+              const curHex = styles.colorOverlay.color;
+              const curRgb = hexToRgb(curHex);
+              const curHsl = rgbToHsl(curRgb);
+              const applyHex = (hex: string) =>
+                setStyles((s) => ({ ...s, colorOverlay: { ...s.colorOverlay, enabled: true, color: hex } }));
+              return (
+                <Fieldset title="Color Overlay">
+                  <BlendModeRow
+                    value={styles.colorOverlay.blendMode}
+                    onChange={(m) => setStyles((s) => ({ ...s, colorOverlay: { ...s.colorOverlay, enabled: true, blendMode: m } }))}
+                    color={curHex}
+                    onChangeColor={applyHex}
+                  />
+                  <SliderRow
+                    label="Opacity"
+                    value={styles.colorOverlay.opacity}
+                    min={0}
+                    max={100}
+                    unit="%"
+                    onChange={(v) => setStyles((s) => ({ ...s, colorOverlay: { ...s.colorOverlay, enabled: true, opacity: v } }))}
+                  />
+                  <div className="mt-2 pt-2 border-t border-[#3b3b3b] space-y-2 text-[11px]">
+                    <div className="grid grid-cols-[54px_1fr] items-center gap-2">
+                      <span className="text-[#c0c0c0]">HEX</span>
+                      <input
+                        type="text"
+                        aria-label="Color Overlay HEX"
+                        value={curHex}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          if (/^#?[0-9a-fA-F]{6}$/.test(raw) || /^#?[0-9a-fA-F]{3}$/.test(raw)) {
+                            applyHex(raw.startsWith('#') ? raw.toUpperCase() : `#${raw.toUpperCase()}`);
+                          }
+                        }}
+                        className="bg-[#232323] border border-[#4a4a4a] rounded px-2 py-0.5 font-mono text-[#f0f0f0]"
+                      />
+                    </div>
+                    <div className="grid grid-cols-[54px_repeat(3,1fr)] items-center gap-1.5">
+                      <span className="text-[#c0c0c0]">RGB</span>
+                      {(['r', 'g', 'b'] as const).map((ch) => (
+                        <label key={ch} className="flex items-center gap-1">
+                          <span className="text-[#9ca3af] uppercase w-3">{ch}</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={255}
+                            aria-label={`Color Overlay ${ch.toUpperCase()}`}
+                            value={curRgb[ch]}
+                            onChange={(e) => {
+                              const v = Math.max(0, Math.min(255, Math.round(Number(e.target.value) || 0)));
+                              applyHex(rgbToHex({ ...curRgb, [ch]: v }));
+                            }}
+                            className="w-full bg-[#232323] border border-[#4a4a4a] rounded px-1 py-0.5 font-mono tabular-nums text-[#f0f0f0]"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-[54px_repeat(3,1fr)] items-center gap-1.5">
+                      <span className="text-[#c0c0c0]">HSL</span>
+                      {(
+                        [
+                          { k: 'h', max: 360 },
+                          { k: 's', max: 100 },
+                          { k: 'l', max: 100 },
+                        ] as const
+                      ).map(({ k, max }) => (
+                        <label key={k} className="flex items-center gap-1">
+                          <span className="text-[#9ca3af] uppercase w-3">{k}</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={max}
+                            aria-label={`Color Overlay ${k.toUpperCase()}`}
+                            value={curHsl[k]}
+                            onChange={(e) => {
+                              const v = Math.max(0, Math.min(max, Math.round(Number(e.target.value) || 0)));
+                              applyHex(rgbToHex(hslToRgb({ ...curHsl, [k]: v })));
+                            }}
+                            className="w-full bg-[#232323] border border-[#4a4a4a] rounded px-1 py-0.5 font-mono tabular-nums text-[#f0f0f0]"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                </Fieldset>
+              );
+            })()}
 
             {activeTab === 'gradient-overlay' && (
               <Fieldset title="Gradient">

@@ -825,18 +825,35 @@ export function strokeBrushLine(
   const strokeAngle = Math.atan2(y1 - y0, x1 - x0);
   const baseStep = Math.max(1, (brush.size * Math.max(1, brush.spacing)) / 100);
   const minLargeStep =
-    brush.size >= 500
-      ? brush.size * 0.2
-      : brush.size >= 200
-        ? brush.size * 0.15
-        : brush.size > 80
+    options.eraser
+      ? brush.size >= 500
+        ? brush.size * 0.12
+        : brush.size >= 200
           ? brush.size * 0.1
-          : brush.size > 30
-            ? Math.max(2, brush.size * 0.08)
-            : 0;
+          : brush.size > 80
+            ? brush.size * 0.08
+            : 0
+      : brush.size >= 500
+        ? brush.size * 0.2
+        : brush.size >= 200
+          ? brush.size * 0.15
+          : brush.size > 80
+            ? brush.size * 0.1
+            : brush.size > 30
+              ? Math.max(2, brush.size * 0.08)
+              : 0;
   const stepPx = Math.max(baseStep, minLargeStep);
-  const maxSteps =
-    brush.size >= 800
+  const maxSteps = options.eraser
+    ? brush.size >= 800
+      ? 4
+      : brush.size >= 400
+        ? 6
+        : brush.size >= 200
+          ? 8
+          : brush.size > 80
+            ? 14
+            : 28
+    : brush.size >= 800
       ? 2
       : brush.size >= 400
         ? 3
@@ -844,9 +861,7 @@ export function strokeBrushLine(
           ? 4
           : brush.size > 80
             ? 8
-            : options.eraser
-              ? 18
-              : 40;
+            : 40;
   const steps = Math.max(1, Math.min(maxSteps, Math.ceil(dist / stepPx)));
   const dabOpts: NonNullable<Parameters<typeof stampBrushDab>[5]> = { ...options, strokeAngle };
   const baseSeed = options.seed;

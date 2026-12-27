@@ -629,13 +629,13 @@ const RightPanelDockInner: React.FC<RightPanelDockProps> = ({
       const c = underlyingScratchRef.current;
       renderDocumentToCanvas(doc, c, { skipColorMode: true, maxLayerIndex: activeIdx - 1 });
       const ctx = c.getContext('2d', { willReadFrequently: true });
-      if (ctx) {
-        const img = ctx.getImageData(0, 0, doc.width, doc.height);
-        return { width: doc.width, height: doc.height, data: img.data };
+      if (ctx && c.width > 0 && c.height > 0) {
+        const img = ctx.getImageData(0, 0, c.width, c.height);
+        return { width: c.width, height: c.height, data: img.data };
       }
     }
     const comp = compositeCanvasRef.current;
-    if (!comp) return null;
+    if (!comp || comp.width <= 0 || comp.height <= 0) return null;
     const cCtx = comp.getContext('2d', { willReadFrequently: true });
     if (!cCtx) return null;
     const img = cCtx.getImageData(0, 0, comp.width, comp.height);

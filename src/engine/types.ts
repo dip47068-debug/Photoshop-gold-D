@@ -350,6 +350,7 @@ export interface VectorPath {
   name: string;
   points: AnchorPoint[];
   closed: boolean;
+  isClippingPath?: boolean;
 }
 
 export interface ShapeData {
