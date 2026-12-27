@@ -64,8 +64,13 @@ import {
 import {
   applySelectionCutOnBuffer,
   ClipboardPayload,
+  ClipboardReadResult,
+  createPasteIntoSelectionMask,
+  createPastedImageLayer,
+  extractFromPasteEventData,
   extractSelectionPixels,
   hasComplexLayerTransform,
+  trimTransparentBounds,
 } from './engine/clipboard';
 import {
   getToolAutoLayerBaseName,
@@ -96,6 +101,7 @@ import {
 import {
   DEFAULT_PREFERENCES,
   RecentProjectRecord,
+  clearAutosaveDocuments,
   loadAutosaveDocuments,
   loadCustomBrushes,
   loadCustomSwatches,
@@ -120,6 +126,27 @@ import {
   pickOpenFilesWithHandles,
   pickSaveHandleForDoc,
 } from './engine/fileHandles';
+import {
+  PathCommandId,
+  combineVectorPaths,
+  convertSelectionToPath,
+  duplicateVectorPath,
+  rasterizeVectorPathToMask,
+  reverseVectorPath,
+  separateVectorPathComponents,
+} from './engine/bezierEngine';
+import {
+  classifySaveError,
+  describeSaveResult,
+  shouldWarnBeforeClosing,
+  validateDocumentBytesHeader,
+} from './engine/safeSave';
+import {
+  hasNativeElectronFs,
+  openNativeFilesDialog,
+  saveNativeFileDialog,
+  writeNativeFileAtomic,
+} from './desktop/nativeFileBridge';
 import { createDocumentFromDimensions, createStarterStudioDocument, DesignTemplate } from './engine/templates';
 import { TopMenuBar, TopMenuDefinition } from './components/TopMenuBar';
 import { LeftToolbar } from './components/LeftToolbar';
@@ -156,6 +183,7 @@ import { PerformanceMonitorModal } from './components/PerformanceMonitorModal';
 import { CloudStorageModal } from './components/CloudStorageModal';
 import { CloudConnectionState, CloudProjectSummary, cloudSyncClient } from './engine/cloudSyncClient';
 import {
+  getPerformanceModeSpec,
   getProfileBudget,
   perfMetrics,
   probeWebGpuCapabilitiesAsync,
@@ -207,6 +235,7 @@ import {
   WritableChunkStream,
 } from './engine/tiledExporter';
 import { isTauriDesktop, toggleNativeFullscreen } from './desktop/tauriBridge';
+import { readSystemClipboard, writeBufferToSystemClipboard } from './desktop/clipboardBridge';
 import {
   buildDisplayProxyFromBlob,
   needsTiledImagePipeline,
@@ -587,11 +616,27 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const linkedFileHandlesRef = useRef<Map<string, LinkedFileInfo>>(new Map());
+  const savingDocIdsRef = useRef<Set<string>>(new Set());
+  const [confirmCloseDocId, setConfirmCloseDocId] = useState<string | null>(null);
+  const [isLiveEffectPreview, setIsLiveEffectPreview] = useState(false);
+  const liveEffectTimerRef = useRef<number | null>(null);
+
+  const triggerLiveEffectPreview = useCallback(() => {
+    setIsLiveEffectPreview(true);
+    if (liveEffectTimerRef.current !== null) {
+      window.clearTimeout(liveEffectTimerRef.current);
+    }
+    liveEffectTimerRef.current = window.setTimeout(() => {
+      liveEffectTimerRef.current = null;
+      setIsLiveEffectPreview(false);
+    }, 180);
+  }, []);
 
   const bindDocFileHandle = useCallback((docId: string, info: LinkedFileInfo) => {
     linkedFileHandlesRef.current.set(docId, info);
     void saveStoredFileHandle(docId, {
       handle: info.handle,
+      nativePath: info.nativePath,
       fileName: info.fileName,
       format: info.format,
       quality: info.quality,
@@ -634,6 +679,9 @@ export default function App() {
   }, [activeDoc?.activeLayerId, selectedLayerIds]);
   const clipboardRef = useRef<ClipboardPayload | null>(clipboardBuffer);
   clipboardRef.current = clipboardBuffer;
+  const lastInternalCopyFingerprintRef = useRef<{ w: number; h: number; hash: number; ts: number } | null>(null);
+  const pendingPasteIntentRef = useRef<{ mode: 'normal' | 'in-place' | 'into'; timer: number | null } | null>(null);
+  const pasteTransformSnapshotRef = useRef<{ layerId: string; transform: Layer['transform'] } | null>(null);
   const copiedStyleRef = useRef<LayerStyles | null>(copiedLayerStyle);
   copiedStyleRef.current = copiedLayerStyle;
 
@@ -723,6 +771,10 @@ export default function App() {
 
   // Non-blocking periodic Autosave to IndexedDB scheduled in browser idle time
   useEffect(() => {
+    if (!preferences.fileHandling.enableRecovery) {
+      void clearAutosaveDocuments();
+      return;
+    }
     const ms = Math.max(10, preferences.fileHandling.autosaveIntervalSec) * 1000;
     let idleHandle: number | null = null;
     const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
@@ -744,7 +796,49 @@ export default function App() {
         else window.clearTimeout(idleHandle);
       }
     };
-  }, [preferences.fileHandling.autosaveIntervalSec]);
+  }, [preferences.fileHandling.autosaveIntervalSec, preferences.fileHandling.enableRecovery]);
+
+  // Warn browser tab/window before closing if unsaved documents exist
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (preferences.fileHandling.confirmCloseUnsaved === false) return;
+      if (docsRef.current.some((d) => shouldWarnBeforeClosing(d))) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [preferences.fileHandling.confirmCloseUnsaved]);
+
+  const performCloseDocument = useCallback((docId: string) => {
+    setDocuments((list) => {
+      if (list.length <= 1) {
+        setShowHome(true);
+        return list;
+      }
+      const cur = list.find((d) => d.id === docId);
+      if (cur) setDeletedDocuments((prev) => [cur, ...prev.filter((x) => x.id !== cur.id)].slice(0, 12));
+      const remaining = list.filter((d) => d.id !== docId);
+      if (activeDocId === docId && remaining[0]) {
+        setActiveDocId(remaining[0].id);
+      }
+      return remaining;
+    });
+  }, [activeDocId]);
+
+  const requestCloseDocument = useCallback(
+    (docId: string) => {
+      const target = docsRef.current.find((d) => d.id === docId);
+      if (!target) return;
+      if (preferences.fileHandling.confirmCloseUnsaved !== false && shouldWarnBeforeClosing(target)) {
+        setConfirmCloseDocId(docId);
+        return;
+      }
+      performCloseDocument(docId);
+    },
+    [performCloseDocument, preferences.fileHandling.confirmCloseUnsaved]
+  );
 
   // Sync preferences with performance telemetry & tile pager budget; probe WebGPU & storage quota
   useEffect(() => {
@@ -1083,6 +1177,7 @@ export default function App() {
 
   const handleLiveWarpPreview = useCallback(
     (patch: Pick<TextData, 'warp' | 'warpAxis' | 'warpBend' | 'warpH' | 'warpV'>) => {
+      triggerLiveEffectPreview();
       setDefaultTextStyle((prev) => ({ ...prev, ...patch }));
       const modalLayerId = activeModal?.type === 'warp-text' ? activeModal.layerId : null;
       if (modalLayerId) {
@@ -1092,7 +1187,7 @@ export default function App() {
         }));
       }
     },
-    [activeModal, updateLayer]
+    [activeModal, triggerLiveEffectPreview, updateLayer]
   );
 
   const handleOpenCharacterPanel = useCallback(() => {
@@ -1112,6 +1207,7 @@ export default function App() {
   const handleLivePreviewLayerStyles = useCallback(
     (patch: { styles: LayerStyles; blendMode: BlendMode; opacity: number; fillOpacity: number }) => {
       if (!activeLayerStyleModalId) return;
+      triggerLiveEffectPreview();
       updateLayer(activeLayerStyleModalId, (l) => ({
         ...l,
         styles: patch.styles,
@@ -1120,7 +1216,7 @@ export default function App() {
         fillOpacity: patch.fillOpacity,
       }));
     },
-    [activeLayerStyleModalId, updateLayer]
+    [activeLayerStyleModalId, triggerLiveEffectPreview, updateLayer]
   );
 
   const openLayerStylesModal = useCallback(
@@ -1457,23 +1553,7 @@ export default function App() {
   );
 
   const handlePathCommand = useCallback(
-    (
-      cmd:
-        | 'make-selection'
-        | 'fill-path'
-        | 'stroke-path'
-        | 'close-path'
-        | 'new-path'
-        | 'create-vector-mask'
-        | 'delete-path'
-        | 'define-custom-shape'
-        | 'clipping-path'
-        | 'free-transform-points'
-        | 'copy-path'
-        | 'copy-complete-stroke'
-        | 'paste-path'
-        | 'paste-complete-stroke'
-    ) => {
+    (cmd: PathCommandId) => {
       if (!activeDoc) return;
       if (cmd === 'new-path') {
         const newPath: VectorPath = {
@@ -1483,6 +1563,22 @@ export default function App() {
           closed: false,
         };
         updateDocument((d) => ({ ...d, paths: [...d.paths, newPath], activePathId: newPath.id }), 'New Path');
+        return;
+      }
+
+      if (cmd === 'selection-to-path') {
+        if (!activeDoc.selection) {
+          notify('Make a selection first to convert Selection to Path.');
+          return;
+        }
+        const workPath = convertSelectionToPath(activeDoc.selection, `Work Path ${activeDoc.paths.length + 1}`, 2.0);
+        if (!workPath) {
+          notify('Selection is too small or empty to trace into a path.', 'error');
+          return;
+        }
+        updateDocument((d) => ({ ...d, paths: [...d.paths, workPath], activePathId: workPath.id }), 'Make Work Path');
+        setActiveTool('pen');
+        notify(`Created editable path "${workPath.name}" (${workPath.points.length} anchors)`);
         return;
       }
 
@@ -1499,6 +1595,23 @@ export default function App() {
           const first = targetPath.points[0];
           ctx.bezierCurveTo(last.outX, last.outY, first.inX, first.inY, first.x, first.y);
           ctx.closePath();
+        }
+        if (targetPath.subpaths) {
+          for (const sp of targetPath.subpaths) {
+            if (sp.points.length === 0) continue;
+            ctx.moveTo(sp.points[0].x, sp.points[0].y);
+            for (let i = 1; i < sp.points.length; i++) {
+              const prev = sp.points[i - 1];
+              const curr = sp.points[i];
+              ctx.bezierCurveTo(prev.outX, prev.outY, curr.inX, curr.inY, curr.x, curr.y);
+            }
+            if (sp.closed && sp.points.length > 2) {
+              const last = sp.points[sp.points.length - 1];
+              const first = sp.points[0];
+              ctx.bezierCurveTo(last.outX, last.outY, first.inX, first.inY, first.x, first.y);
+              ctx.closePath();
+            }
+          }
         }
       };
 
@@ -1555,6 +1668,7 @@ export default function App() {
           name: `${clip.path.name} Copy`,
           closed: clip.path.closed,
           points: clip.path.points.map((pt) => ({
+            ...pt,
             x: pt.x + offset,
             y: pt.y + offset,
             inX: pt.inX + offset,
@@ -1571,6 +1685,22 @@ export default function App() {
           const st = clip.stroke ?? { color: foregroundColor, size: brush.size, hardness: brush.hardness };
           renderStrokeOnEditableLayer(pasted, st.color, st.size, 'Paste Complete Stroke');
         }
+        return;
+      }
+
+      if (cmd === 'edit-vector-mask') {
+        if (!activeLayer?.vectorMask || activeLayer.vectorMask.length < 2) {
+          notify('Active layer does not have a Vector Mask.');
+          return;
+        }
+        const vmPath: VectorPath = {
+          id: `vm_${activeLayer.id}_${Date.now()}`,
+          name: `${activeLayer.name} Vector Mask`,
+          points: activeLayer.vectorMask.map((pt) => ({ ...pt })),
+          closed: activeLayer.vectorMaskClosed !== false,
+        };
+        updateDocument((d) => ({ ...d, paths: [...d.paths, vmPath], activePathId: vmPath.id }), 'Edit Vector Mask Path');
+        setActiveTool('direct-select');
         return;
       }
 
@@ -1591,6 +1721,53 @@ export default function App() {
             activePathId: nextPaths[nextPaths.length - 1]?.id ?? null,
           };
         }, 'Delete Path');
+        return;
+      }
+
+      if (cmd === 'duplicate-path') {
+        const dup = duplicateVectorPath(path, 16, 16);
+        updateDocument((d) => ({ ...d, paths: [...d.paths, dup], activePathId: dup.id }), 'Duplicate Path');
+        notify(`Duplicated path "${path.name}"`);
+        return;
+      }
+
+      if (cmd === 'reverse-path') {
+        const reversed = reverseVectorPath(path);
+        updateDocument(
+          (d) => ({ ...d, paths: d.paths.map((p) => (p.id === path.id ? reversed : p)) }),
+          'Reverse Path Direction'
+        );
+        notify(`Reversed path direction for "${path.name}"`);
+        return;
+      }
+
+      if (cmd === 'combine-paths') {
+        if (activeDoc.paths.length < 2) {
+          notify('Create at least 2 paths to combine.');
+          return;
+        }
+        const combined = combineVectorPaths(activeDoc.paths);
+        if (!combined) return;
+        updateDocument(() => ({ ...activeDoc, paths: [combined], activePathId: combined.id }), 'Combine Paths');
+        notify(`Combined ${activeDoc.paths.length} paths into "${combined.name}"`);
+        return;
+      }
+
+      if (cmd === 'separate-path') {
+        const separated = separateVectorPathComponents(path);
+        if (separated.length <= 1) {
+          notify('Path has no separate subpaths to split.');
+          return;
+        }
+        updateDocument(
+          (d) => ({
+            ...d,
+            paths: [...d.paths.filter((p) => p.id !== path.id), ...separated],
+            activePathId: separated[0].id,
+          }),
+          'Separate Subpaths'
+        );
+        notify(`Separated "${path.name}" into ${separated.length} paths`);
         return;
       }
 
@@ -1634,6 +1811,56 @@ export default function App() {
         return;
       }
 
+      if (cmd === 'create-layer-mask') {
+        if (!activeLayer) {
+          notify('Select a layer first to create a Layer Mask.');
+          return;
+        }
+        if (path.points.length < 3) {
+          notify('Need at least 3 anchor points to rasterize into a Layer Mask.');
+          return;
+        }
+        const dims = computeWorkingRasterDimensions(activeDoc.width, activeDoc.height);
+        const scaledPath: VectorPath = dims.isProxy
+          ? {
+              ...path,
+              points: path.points.map((p) => ({
+                ...p,
+                x: p.x * dims.scale,
+                y: p.y * dims.scale,
+                inX: p.inX * dims.scale,
+                inY: p.inY * dims.scale,
+                outX: p.outX * dims.scale,
+                outY: p.outY * dims.scale,
+              })),
+            }
+          : path;
+        const maskSel = rasterizeVectorPathToMask(scaledPath, dims.width, dims.height, {
+          feather: toolOptions.feather,
+          antiAlias: true,
+        });
+        const rgba = new Uint8ClampedArray(dims.width * dims.height * 4);
+        for (let i = 0; i < maskSel.data.length; i++) {
+          const v = maskSel.data[i];
+          const k = i * 4;
+          rgba[k] = v;
+          rgba[k + 1] = v;
+          rgba[k + 2] = v;
+          rgba[k + 3] = 255;
+        }
+        updateLayer(
+          activeLayer.id,
+          (l) => ({
+            ...l,
+            mask: { width: dims.width, height: dims.height, data: rgba },
+            maskEnabled: true,
+          }),
+          'Path to Layer Mask'
+        );
+        notify(`Rasterized "${path.name}" to layer mask on "${activeLayer.name}".`);
+        return;
+      }
+
       if (cmd === 'clipping-path') {
         const nextFlag = !path.isClippingPath;
         updateDocument(
@@ -1662,7 +1889,7 @@ export default function App() {
         return;
       }
 
-      if (cmd === 'define-custom-shape') {
+      if (cmd === 'define-custom-shape' || cmd === 'create-shape-layer') {
         const xs = path.points.map((p) => p.x);
         const ys = path.points.map((p) => p.y);
         const minX = Math.min(...xs);
@@ -1671,7 +1898,7 @@ export default function App() {
         const h = Math.max(10, Math.round(Math.max(...ys) - minY));
         const shapeLayer: Layer = {
           id: `layer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          name: `Custom Shape ${activeDoc.layers.length + 1}`,
+          name: cmd === 'create-shape-layer' ? `Shape (${path.name})` : `Custom Shape ${activeDoc.layers.length + 1}`,
           type: 'shape',
           visible: true,
           locked: false,
@@ -1699,21 +1926,25 @@ export default function App() {
         };
         updateDocument(
           (d) => ({ ...d, layers: [...d.layers, shapeLayer], activeLayerId: shapeLayer.id }),
-          'Define Custom Shape'
+          cmd === 'create-shape-layer' ? 'Create Shape Layer' : 'Define Custom Shape'
         );
-        try {
-          const saved = JSON.parse(localStorage.getItem('photoshopd_user_custom_shapes') || '[]');
-          saved.push({
-            id: `user_shape_${Date.now()}`,
-            name: path.name,
-            closed: path.closed || path.points.length >= 3,
-            points: path.points,
-          });
-          localStorage.setItem('photoshopd_user_custom_shapes', JSON.stringify(saved.slice(-50)));
-        } catch {
-          // ignore storage quota errors
+        if (cmd === 'define-custom-shape') {
+          try {
+            const saved = JSON.parse(localStorage.getItem('photoshopd_user_custom_shapes') || '[]');
+            saved.push({
+              id: `user_shape_${Date.now()}`,
+              name: path.name,
+              closed: path.closed || path.points.length >= 3,
+              points: path.points,
+            });
+            localStorage.setItem('photoshopd_user_custom_shapes', JSON.stringify(saved.slice(-50)));
+          } catch {
+            // ignore storage quota errors
+          }
+          notify(`Defined custom shape from "${path.name}".`);
+        } else {
+          notify(`Created vector shape layer from "${path.name}".`);
         }
-        notify(`Defined custom shape from "${path.name}".`);
         return;
       }
 
@@ -1821,30 +2052,31 @@ export default function App() {
           return;
         }
         const dims = computeWorkingRasterDimensions(activeDoc.width, activeDoc.height);
-        const c = document.createElement('canvas');
-        c.width = dims.width;
-        c.height = dims.height;
-        const ctx = c.getContext('2d')!;
-        if (dims.isProxy) ctx.scale(dims.scale, dims.scale);
-        traceBezierPath(ctx, path);
-        ctx.closePath();
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fill();
-        const img = ctx.getImageData(0, 0, dims.width, dims.height).data;
-        const mask = new Uint8ClampedArray(dims.width * dims.height);
-        for (let i = 0; i < mask.length; i++) mask[i] = img[i * 4 + 3];
-        c.width = 0;
-        c.height = 0;
+        const scaledPath: VectorPath = dims.isProxy
+          ? {
+              ...path,
+              points: path.points.map((p) => ({
+                ...p,
+                x: p.x * dims.scale,
+                y: p.y * dims.scale,
+                inX: p.inX * dims.scale,
+                inY: p.inY * dims.scale,
+                outX: p.outX * dims.scale,
+                outY: p.outY * dims.scale,
+              })),
+            }
+          : path;
+        const maskSel = rasterizeVectorPathToMask(scaledPath, dims.width, dims.height, {
+          feather: toolOptions.feather,
+          antiAlias: true,
+        });
         updateDocument(
           (d) => ({
             ...d,
             selection: {
-              width: dims.width,
-              height: dims.height,
+              ...maskSel,
               logicalWidth: dims.isProxy ? activeDoc.width : undefined,
               logicalHeight: dims.isProxy ? activeDoc.height : undefined,
-              data: mask,
-              bounds: computeSelectionBounds(mask, dims.width, dims.height),
             },
           }),
           'Path to Selection'
@@ -1906,6 +2138,7 @@ export default function App() {
       notify,
       setActiveTool,
       setFreeTransformActive,
+      toolOptions.feather,
       toolOptions.penMode,
       toolOptions.shapeFillColor,
       toolOptions.shapeStrokeColor,
@@ -1927,11 +2160,18 @@ export default function App() {
   );
 
   const handleOpenFiles = useCallback(
-    async (files: FileList | File[], asLayerOnly = false, handles?: WritableFileHandleLike[]) => {
+    async (
+      files: FileList | File[],
+      asLayerOnly = false,
+      handles?: Array<WritableFileHandleLike | undefined>,
+      nativePaths?: Array<string | undefined>
+    ) => {
       const fileArray = Array.from(files);
       for (let i = 0; i < fileArray.length; i++) {
         const file = fileArray[i];
         const linkedHandle = handles?.[i];
+        const nativePath = nativePaths?.[i];
+        const hasNativeLink = Boolean(linkedHandle || nativePath);
         const importTask = backgroundTaskManager.startTask('import', `Open ${file.name}`, {
           totalBytes: file.size,
           detail: 'Inspecting container header...',
@@ -1947,9 +2187,10 @@ export default function App() {
             importTask.update({ detail: 'Streaming .psdl tiled project & verifying CRC32...', progress: 25 });
             const res = await openTiledProjectFromBlob(file, { verifyChecksums: true, taskHandle: importTask });
             const loaded = res.document;
-            if (linkedHandle && !asLayerOnly) {
+            if (hasNativeLink && !asLayerOnly) {
               bindDocFileHandle(loaded.id, {
                 handle: linkedHandle,
+                nativePath,
                 fileName: file.name,
                 format: 'psdl',
                 quality: 0.94,
@@ -1976,9 +2217,10 @@ export default function App() {
             importTask.update({ detail: 'Parsing native project...', progress: 45 });
             const text = await file.text();
             const loaded = deserializeNativeProject(text);
-            if (linkedHandle && !asLayerOnly) {
+            if (hasNativeLink && !asLayerOnly) {
               bindDocFileHandle(loaded.id, {
                 handle: linkedHandle,
+                nativePath,
                 fileName: file.name,
                 format: 'psd_d',
                 quality: 0.92,
@@ -1991,22 +2233,23 @@ export default function App() {
             setShowHome(false);
             importTask.complete('Native project loaded');
             notify(
-              linkedHandle
+              hasNativeLink
                 ? `Opened "${file.name}" — Ctrl+S overwrites this file`
                 : `Opened project "${loaded.name}"`
             );
             continue;
           }
 
-          if (ext === 'psd') {
-            importTask.update({ detail: 'Parsing Photoshop PSD channels...', progress: 45 });
+          if (ext === 'psd' || ext === 'psb') {
+            importTask.update({ detail: 'Parsing Photoshop PSD/PSB channels...', progress: 45 });
             const buf = await file.arrayBuffer();
             const report = importPsdBuffer(buf, file.name);
-            if (linkedHandle && !asLayerOnly) {
+            if (hasNativeLink && !asLayerOnly) {
               bindDocFileHandle(report.document.id, {
                 handle: linkedHandle,
+                nativePath,
                 fileName: file.name,
-                format: 'psd',
+                format: ext === 'psb' ? 'psb' : 'psd',
                 quality: 0.92,
                 includeLayers: true,
                 includeAlpha: true,
@@ -2015,14 +2258,14 @@ export default function App() {
             setDocuments((prev) => [...prev, report.document]);
             setActiveDocId(report.document.id);
             setShowHome(false);
-            importTask.complete(`PSD imported (${report.document.layers.length} layers)`);
+            importTask.complete(`${ext.toUpperCase()} imported (${report.document.layers.length} layers)`);
             if (report.warnings.length > 0) {
               setActiveModal({ type: 'psd-report', warnings: report.warnings });
             } else {
               notify(
-                linkedHandle
-                  ? `Opened PSD "${file.name}" — Ctrl+S overwrites this file`
-                  : `Imported PSD "${file.name}"`
+                hasNativeLink
+                  ? `Opened ${ext.toUpperCase()} "${file.name}" — Ctrl+S overwrites this file`
+                  : `Imported ${ext.toUpperCase()} "${file.name}"`
               );
             }
             continue;
@@ -2031,20 +2274,86 @@ export default function App() {
           if (ext === 'pdf') {
             importTask.update({ detail: 'Reading layered PDF stream...', progress: 45 });
             const pdfBytes = new Uint8Array(await file.arrayBuffer());
-            const restored = extractLayeredPdfDocument(pdfBytes, file.name);
+            let restored = extractLayeredPdfDocument(pdfBytes, file.name);
+            let sourceWasFlattenedPdf = false;
             if (!restored) {
-              importTask.fail('No editable layer metadata found');
-              notify(`"${file.name}" has no editable layer metadata — open a Photoshop PDF saved from PHOTOSHOP D`, 'error');
-              continue;
+              // Fallback for external/non-layered PDFs: extract embedded JPEG page raster or MediaBox dimensions
+              sourceWasFlattenedPdf = true;
+              const ascii = new TextDecoder('latin1').decode(pdfBytes.subarray(0, Math.min(pdfBytes.length, 64 * 1024)));
+              const mb = ascii.match(/\/MediaBox\s*\[\s*([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s*\]/);
+              const mbW = mb ? Math.max(64, Math.min(8192, Math.round(Math.abs(Number(mb[3]) - Number(mb[1]))))) : 1200;
+              const mbH = mb ? Math.max(64, Math.min(8192, Math.round(Math.abs(Number(mb[4]) - Number(mb[2]))))) : 1600;
+              let pageBuf: PixelBuffer | null = null;
+              for (let j = 0; j + 4 < pdfBytes.length; j++) {
+                if (pdfBytes[j] === 0xff && pdfBytes[j + 1] === 0xd8 && pdfBytes[j + 2] === 0xff) {
+                  let endIdx = -1;
+                  for (let k = j + 3; k + 1 < pdfBytes.length; k++) {
+                    if (pdfBytes[k] === 0xff && pdfBytes[k + 1] === 0xd9) {
+                      endIdx = k + 2;
+                      break;
+                    }
+                  }
+                  if (endIdx > j) {
+                    try {
+                      const jpgBlob = new Blob([pdfBytes.slice(j, endIdx)], { type: 'image/jpeg' });
+                      const objUrl = URL.createObjectURL(jpgBlob);
+                      const img = new Image();
+                      await new Promise<void>((res, rej) => {
+                        img.onload = () => res();
+                        img.onerror = () => rej(new Error('Embedded JPEG decode error'));
+                        img.src = objUrl;
+                      });
+                      const c = document.createElement('canvas');
+                      c.width = img.naturalWidth || mbW;
+                      c.height = img.naturalHeight || mbH;
+                      const cctx = c.getContext('2d')!;
+                      cctx.drawImage(img, 0, 0);
+                      const d = cctx.getImageData(0, 0, c.width, c.height);
+                      pageBuf = { width: c.width, height: c.height, data: d.data };
+                      c.width = 0;
+                      c.height = 0;
+                      URL.revokeObjectURL(objUrl);
+                      break;
+                    } catch {
+                      // continue scanning
+                    }
+                  }
+                }
+              }
+              if (pageBuf) {
+                restored = createDocumentFromDimensions(file.name.replace(/\.[^.]+$/, ''), pageBuf.width, pageBuf.height, 72, 'transparent', [
+                  {
+                    id: `layer_pdf_${Date.now()}`,
+                    name: 'PDF Page 1',
+                    type: 'pixel',
+                    visible: true,
+                    locked: false,
+                    opacity: 100,
+                    fillOpacity: 100,
+                    blendMode: 'normal',
+                    parentId: null,
+                    clippingMask: false,
+                    transform: defaultTransform(),
+                    pixels: pageBuf,
+                    styles: {},
+                  },
+                ]);
+              } else {
+                importTask.fail('External flattened PDF contains no editable layer stream');
+                notify(`"${file.name}" has no editable layer metadata — open a Photoshop PDF saved from PHOTOSHOP D`, 'error');
+                continue;
+              }
             }
-            if (linkedHandle && !asLayerOnly) {
+            if (hasNativeLink && !asLayerOnly) {
               bindDocFileHandle(restored.id, {
                 handle: linkedHandle,
+                nativePath,
                 fileName: file.name,
                 format: 'pdf',
                 quality: 0.94,
                 includeLayers: true,
                 includeAlpha: true,
+                sourceWasFlattenedPdf,
               });
             }
             setDocuments((prev) => [...prev, restored]);
@@ -2052,9 +2361,9 @@ export default function App() {
             setShowHome(false);
             importTask.complete('PDF loaded');
             notify(
-              linkedHandle
-                ? `Opened layered PDF "${file.name}" (${restored.layers.length} layers) — Ctrl+S overwrites this file`
-                : `Opened layered PDF "${file.name}" (${restored.layers.length} layers)`
+              hasNativeLink
+                ? `Opened ${sourceWasFlattenedPdf ? 'flattened ' : 'layered '}PDF "${file.name}" (${restored.layers.length} layers) — Ctrl+S overwrites this file`
+                : `Opened ${sourceWasFlattenedPdf ? 'flattened ' : 'layered '}PDF "${file.name}" (${restored.layers.length} layers)`
             );
             continue;
           }
@@ -2067,9 +2376,10 @@ export default function App() {
             const decodedTiff = await decodeTiffOrBigTiffFromBlob(file, file.name);
             if (decodedTiff.document && !asLayerOnly) {
               const restored = decodedTiff.document;
-              if (linkedHandle) {
+              if (hasNativeLink) {
                 bindDocFileHandle(restored.id, {
                   handle: linkedHandle,
+                  nativePath,
                   fileName: file.name,
                   format: inspected.isBigTiff ? 'bigtiff' : 'tiff',
                   quality: 0.94,
@@ -2082,7 +2392,7 @@ export default function App() {
               setShowHome(false);
               importTask.complete(`Opened layered ${inspected.isBigTiff ? 'BigTIFF' : 'TIFF'}`);
               notify(
-                linkedHandle
+                hasNativeLink
                   ? `Opened layered ${inspected.isBigTiff ? 'BigTIFF' : 'TIFF'} "${file.name}" (${restored.layers.length} layers) — Ctrl+S overwrites this file`
                   : `Opened layered ${inspected.isBigTiff ? 'BigTIFF' : 'TIFF'} "${file.name}" (${restored.layers.length} layers)`
               );
@@ -2388,9 +2698,10 @@ export default function App() {
             );
             doc.zoom = computeFitZoom(doc.width, doc.height);
             const inferredFormat = inferFormatFromFileName(file.name);
-            if (linkedHandle && inferredFormat) {
+            if (hasNativeLink && inferredFormat) {
               bindDocFileHandle(doc.id, {
                 handle: linkedHandle,
+                nativePath,
                 fileName: file.name,
                 format: inferredFormat,
                 quality: Math.max(0.1, Math.min(1, preferences.fileHandling.defaultExportQuality / 100)),
@@ -2398,6 +2709,7 @@ export default function App() {
                   inferredFormat === 'psdl' ||
                   inferredFormat === 'bigtiff' ||
                   inferredFormat === 'psd' ||
+                  inferredFormat === 'psb' ||
                   inferredFormat === 'psd_d' ||
                   inferredFormat === 'tiff' ||
                   inferredFormat === 'pdf' ||
@@ -2411,7 +2723,7 @@ export default function App() {
             importTask.complete(`Opened ${docW.toLocaleString()}×${docH.toLocaleString()}`);
             notify(
               importWarning ||
-                (linkedHandle && inferredFormat
+                (hasNativeLink && inferredFormat
                   ? `Opened "${file.name}" (${docW.toLocaleString()}×${docH.toLocaleString()} px) — Ctrl+S replaces this file`
                   : tiledMeta
                   ? `Opened "${file.name}" at full ${docW.toLocaleString()}×${docH.toLocaleString()} px via virtual canvas tiles`
@@ -2429,6 +2741,20 @@ export default function App() {
   );
 
   const handleTriggerOpenFile = useCallback(async () => {
+    if (hasNativeElectronFs()) {
+      const nativeRes = await openNativeFilesDialog();
+      if (nativeRes === 'cancelled') return;
+      if (Array.isArray(nativeRes) && nativeRes.length > 0) {
+        const files = nativeRes.map((f) => new File([new Uint8Array(f.bytes)], f.name));
+        await handleOpenFiles(
+          files,
+          false,
+          undefined,
+          nativeRes.map((f) => f.path)
+        );
+        return;
+      }
+    }
     const res = await pickOpenFilesWithHandles();
     if (res.status === 'cancelled') return;
     if (res.status === 'picked') {
@@ -2523,150 +2849,306 @@ export default function App() {
     async (copyName?: string) => {
       canvasNudgeRef.current?.flush();
       if (!activeDoc) return;
+      if (savingDocIdsRef.current.has(activeDoc.id)) {
+        notify('Save already in progress for this document — please wait.', 'error');
+        return;
+      }
+      savingDocIdsRef.current.add(activeDoc.id);
       const saveTask = backgroundTaskManager.startTask('save', `Save ${copyName || activeDoc.name}`, {
         detail: 'Preparing project save...',
       });
 
-      // Authentic Adobe Photoshop Ctrl+S behavior:
-      // 1) If this document is already linked to a file on device storage, overwrite THAT exact file in place.
-      // 2) Otherwise, prompt once with the device Save picker and remember the chosen file handle.
-      // 3) If direct disk overwrite is unavailable in the browser/iframe, fall back to download + Recent Projects.
-      if (!copyName) {
-        let linked = linkedFileHandlesRef.current.get(activeDoc.id) ?? null;
-        if (!linked) {
-          const stored = await loadStoredFileHandle(activeDoc.id);
-          if (stored?.handle && typeof (stored.handle as WritableFileHandleLike).createWritable === 'function') {
-            const inferred = inferFormatFromFileName(stored.fileName) ?? (stored.format as ExportFormat) ?? 'psd_d';
-            linked = {
-              handle: stored.handle as WritableFileHandleLike,
-              fileName: stored.fileName,
-              format: inferred,
-              quality: stored.quality ?? 0.92,
-              includeLayers:
-                stored.includeLayers ??
-                (inferred === 'psdl' ||
-                  inferred === 'bigtiff' ||
-                  inferred === 'psd' ||
-                  inferred === 'psd_d' ||
-                  inferred === 'tiff' ||
-                  inferred === 'pdf' ||
-                  inferred === 'pdf-unmerged'),
-              includeAlpha: stored.includeAlpha ?? true,
-            };
-            linkedFileHandlesRef.current.set(activeDoc.id, linked);
+      try {
+        if (!copyName) {
+          let linked = linkedFileHandlesRef.current.get(activeDoc.id) ?? null;
+          if (!linked) {
+            const stored = await loadStoredFileHandle(activeDoc.id);
+            const hasHandle = Boolean(stored?.handle && typeof (stored.handle as WritableFileHandleLike).createWritable === 'function');
+            if (stored && (hasHandle || stored.nativePath)) {
+              const inferred = inferFormatFromFileName(stored.fileName) ?? (stored.format as ExportFormat) ?? 'psd_d';
+              linked = {
+                handle: hasHandle ? (stored.handle as WritableFileHandleLike) : undefined,
+                nativePath: stored.nativePath,
+                fileName: stored.fileName,
+                format: inferred,
+                quality: stored.quality ?? 0.92,
+                includeLayers:
+                  stored.includeLayers ??
+                  (inferred === 'psdl' ||
+                    inferred === 'bigtiff' ||
+                    inferred === 'psd' ||
+                    inferred === 'psb' ||
+                    inferred === 'psd_d' ||
+                    inferred === 'tiff' ||
+                    inferred === 'pdf' ||
+                    inferred === 'pdf-unmerged'),
+                includeAlpha: stored.includeAlpha ?? true,
+              };
+              linkedFileHandlesRef.current.set(activeDoc.id, linked);
+            }
           }
-        }
 
-        if (linked) {
-          try {
-            const granted = await ensureReadWritePermission(linked.handle);
-            if (!granted) {
-              saveTask.fail('Save permission denied');
-              notify('Save permission denied — use Save As (Ctrl+Shift+S) to choose a file', 'error');
+          if (linked) {
+            const targetFormat: ExportFormat =
+              preferences.fileHandling.preserveFormatOnCtrlS === false ? 'psd_d' : linked.format;
+            if (linked.nativePath && hasNativeElectronFs()) {
+              try {
+                const { blob, warnings } = await exportDocumentAsBlob(activeDoc, targetFormat, {
+                  quality: linked.quality,
+                  includeLayers: linked.includeLayers,
+                  includeAlpha: linked.includeAlpha,
+                  maxTileDim: preferences.performance.exportTileSize ?? 4096,
+                  preferStreaming: preferences.performance.preferStreamingExport !== false,
+                });
+                const bytes = new Uint8Array(await blob.arrayBuffer());
+                const headerCheck = validateDocumentBytesHeader(bytes, targetFormat);
+                if (!headerCheck.ok) {
+                  throw new Error(headerCheck.reason || 'Header integrity check failed before write.');
+                }
+                const writeRes = await writeNativeFileAtomic(linked.nativePath, blob, targetFormat);
+                clearAllMemoryPools();
+                if (!writeRes.ok) {
+                  throw Object.assign(new Error(writeRes.error || 'Atomic write failed'), { code: writeRes.code });
+                }
+                if (
+                  targetFormat === 'psdl' ||
+                  targetFormat === 'psd_d' ||
+                  targetFormat === 'psd' ||
+                  targetFormat === 'psb' ||
+                  targetFormat === 'tiff' ||
+                  targetFormat === 'bigtiff' ||
+                  targetFormat === 'pdf'
+                ) {
+                  await saveRecentProject(activeDoc);
+                  loadRecentProjects().then(setRecentProjects);
+                }
+                updateDocument((d) => ({ ...d, dirty: false }));
+                const outcome = describeSaveResult(linked.fileName, targetFormat, warnings, {
+                  sourceWasFlattenedPdf: linked.sourceWasFlattenedPdf,
+                });
+                saveTask.complete(outcome.summary);
+                notify(outcome.warning ? `${outcome.summary} — ${outcome.warning}` : outcome.summary);
+                return;
+              } catch (err: unknown) {
+                clearAllMemoryPools();
+                const classified = classifySaveError(err, linked.fileName);
+                saveTask.fail(classified.message);
+                notify(classified.message, 'error');
+                if (classified.code !== 'not-found') {
+                  return;
+                }
+                linkedFileHandlesRef.current.delete(activeDoc.id);
+              }
+            } else if (linked.handle) {
+              try {
+                const granted = await ensureReadWritePermission(linked.handle);
+                if (!granted) {
+                  saveTask.fail('Save permission denied');
+                  notify('Save permission denied — use Save As (Ctrl+Shift+S) to choose a file', 'error');
+                  return;
+                }
+                const { blob, warnings } = await exportDocumentAsBlob(activeDoc, targetFormat, {
+                  quality: linked.quality,
+                  includeLayers: linked.includeLayers,
+                  includeAlpha: linked.includeAlpha,
+                  maxTileDim: preferences.performance.exportTileSize ?? 4096,
+                  preferStreaming: preferences.performance.preferStreamingExport !== false,
+                });
+                const bytes = new Uint8Array(await blob.arrayBuffer());
+                const headerCheck = validateDocumentBytesHeader(bytes, targetFormat);
+                if (!headerCheck.ok) {
+                  throw new Error(headerCheck.reason || 'Header integrity check failed before overwrite.');
+                }
+                clearAllMemoryPools();
+                await overwriteHandleWithBlob(linked.handle, blob);
+                if (
+                  targetFormat === 'psdl' ||
+                  targetFormat === 'psd_d' ||
+                  targetFormat === 'psd' ||
+                  targetFormat === 'psb' ||
+                  targetFormat === 'tiff' ||
+                  targetFormat === 'bigtiff' ||
+                  targetFormat === 'pdf'
+                ) {
+                  await saveRecentProject(activeDoc);
+                  loadRecentProjects().then(setRecentProjects);
+                }
+                updateDocument((d) => ({ ...d, dirty: false }));
+                const outcome = describeSaveResult(linked.fileName, targetFormat, warnings, {
+                  sourceWasFlattenedPdf: linked.sourceWasFlattenedPdf,
+                });
+                saveTask.complete(outcome.summary);
+                notify(outcome.warning ? `${outcome.summary} — ${outcome.warning}` : outcome.summary);
+                return;
+              } catch (err: unknown) {
+                clearAllMemoryPools();
+                const classified = classifySaveError(err, linked.fileName);
+                saveTask.fail(classified.message);
+                notify(classified.message, 'error');
+                if (classified.code !== 'not-found') {
+                  return;
+                }
+                linkedFileHandlesRef.current.delete(activeDoc.id);
+              }
+            }
+          }
+
+          if (hasNativeElectronFs()) {
+            const dlg = await saveNativeFileDialog({
+              suggestedName: `${activeDoc.name}.psd_d`,
+              format: 'psd_d',
+            });
+            if (dlg !== 'unsupported') {
+              if (dlg.cancelled) {
+                saveTask.fail('Cancelled');
+                return;
+              }
+              if (dlg.path && dlg.name) {
+                const format = inferFormatFromFileName(dlg.name) ?? 'psd_d';
+                const info: LinkedFileInfo = {
+                  nativePath: dlg.path,
+                  fileName: dlg.name,
+                  format,
+                  quality: Math.max(0.1, Math.min(1, preferences.fileHandling.defaultExportQuality / 100)),
+                  includeLayers:
+                    format === 'psdl' ||
+                    format === 'bigtiff' ||
+                    format === 'psd' ||
+                    format === 'psb' ||
+                    format === 'psd_d' ||
+                    format === 'tiff' ||
+                    format === 'pdf' ||
+                    format === 'pdf-unmerged',
+                  includeAlpha: true,
+                };
+                const { blob, warnings } = await exportDocumentAsBlob(activeDoc, format, {
+                  quality: info.quality,
+                  includeLayers: info.includeLayers,
+                  includeAlpha: info.includeAlpha,
+                  maxTileDim: preferences.performance.exportTileSize ?? 4096,
+                  preferStreaming: preferences.performance.preferStreamingExport !== false,
+                });
+                const bytes = new Uint8Array(await blob.arrayBuffer());
+                const headerCheck = validateDocumentBytesHeader(bytes, format);
+                if (!headerCheck.ok) {
+                  throw new Error(headerCheck.reason || 'Header integrity check failed.');
+                }
+                const writeRes = await writeNativeFileAtomic(dlg.path, blob, format);
+                clearAllMemoryPools();
+                if (!writeRes.ok) {
+                  throw Object.assign(new Error(writeRes.error || 'Atomic write failed'), { code: writeRes.code });
+                }
+                bindDocFileHandle(activeDoc.id, info);
+                await saveRecentProject(activeDoc);
+                loadRecentProjects().then(setRecentProjects);
+                const baseName = dlg.name.replace(/\.[^.]+$/, '') || activeDoc.name;
+                updateDocument((d) => ({ ...d, name: baseName, dirty: false }));
+                const outcome = describeSaveResult(dlg.name, format);
+                saveTask.complete(outcome.summary);
+                notify(warnings[0] ? `${outcome.summary} — ${warnings[0]}` : `${outcome.summary} — Ctrl+S will overwrite this file`);
+                return;
+              }
+            }
+          }
+
+          const picked = await pickSaveHandleForDoc(activeDoc.name, 'psd_d');
+          if (picked.status === 'cancelled') {
+            saveTask.fail('Cancelled');
+            return;
+          }
+          if (picked.status === 'picked') {
+            try {
+              const format = picked.format;
+              const info: LinkedFileInfo = {
+                handle: picked.handle,
+                fileName: picked.handle.name,
+                format,
+                quality: Math.max(0.1, Math.min(1, preferences.fileHandling.defaultExportQuality / 100)),
+                includeLayers:
+                  format === 'psdl' ||
+                  format === 'bigtiff' ||
+                  format === 'psd' ||
+                  format === 'psb' ||
+                  format === 'psd_d' ||
+                  format === 'tiff' ||
+                  format === 'pdf' ||
+                  format === 'pdf-unmerged',
+                includeAlpha: true,
+              };
+              const { blob, warnings } = await exportDocumentAsBlob(activeDoc, format, {
+                quality: info.quality,
+                includeLayers: info.includeLayers,
+                includeAlpha: info.includeAlpha,
+                maxTileDim: preferences.performance.exportTileSize ?? 4096,
+                preferStreaming: preferences.performance.preferStreamingExport !== false,
+              });
+              const bytes = new Uint8Array(await blob.arrayBuffer());
+              const headerCheck = validateDocumentBytesHeader(bytes, format);
+              if (!headerCheck.ok) {
+                throw new Error(headerCheck.reason || 'Header integrity check failed.');
+              }
+              clearAllMemoryPools();
+              await overwriteHandleWithBlob(picked.handle, blob);
+              bindDocFileHandle(activeDoc.id, info);
+              if (
+                format === 'psdl' ||
+                format === 'psd_d' ||
+                format === 'psd' ||
+                format === 'psb' ||
+                format === 'tiff' ||
+                format === 'bigtiff' ||
+                format === 'pdf'
+              ) {
+                await saveRecentProject(activeDoc);
+                loadRecentProjects().then(setRecentProjects);
+              }
+              const baseName = picked.handle.name.replace(/\.[^.]+$/, '') || activeDoc.name;
+              updateDocument((d) => ({ ...d, name: baseName, dirty: false }));
+              const outcome = describeSaveResult(picked.handle.name, format);
+              saveTask.complete(outcome.summary);
+              notify(warnings[0] ? `${outcome.summary} — ${warnings[0]}` : `${outcome.summary} — Ctrl+S will overwrite this file`);
+              return;
+            } catch (err: unknown) {
+              clearAllMemoryPools();
+              const classified = classifySaveError(err, picked.handle.name);
+              saveTask.fail(classified.message);
+              notify(classified.message, 'error');
               return;
             }
-            const { blob, warnings } = await exportDocumentAsBlob(activeDoc, linked.format, {
-              quality: linked.quality,
-              includeLayers: linked.includeLayers,
-              includeAlpha: linked.includeAlpha,
-              maxTileDim: preferences.performance.exportTileSize ?? 4096,
-              preferStreaming: preferences.performance.preferStreamingExport !== false,
-            });
-            clearAllMemoryPools();
-            await overwriteHandleWithBlob(linked.handle, blob);
-            if (linked.format === 'psdl' || linked.format === 'psd_d' || linked.format === 'psd' || linked.format === 'tiff' || linked.format === 'bigtiff' || linked.format === 'pdf') {
-              await saveRecentProject(activeDoc);
-              loadRecentProjects().then(setRecentProjects);
-            }
-            updateDocument((d) => ({ ...d, dirty: false }));
-            saveTask.complete(`Saved "${linked.fileName}"`);
-            notify(warnings[0] ? `Saved "${linked.fileName}" — ${warnings[0]}` : `Saved & replaced "${linked.fileName}"`);
-            return;
-          } catch (err: unknown) {
-            clearAllMemoryPools();
-            // Handle became stale/deleted — prompt user to pick again below
-            linkedFileHandlesRef.current.delete(activeDoc.id);
-            notify(
-              err instanceof Error ? `Could not overwrite "${linked.fileName}" — pick save location` : 'Re-select save location',
-              'error'
-            );
           }
         }
 
-        const picked = await pickSaveHandleForDoc(activeDoc.name, 'psd_d');
-        if (picked.status === 'cancelled') {
-          saveTask.fail('Cancelled');
-          return;
+        // Fallback download (copy save or sandboxed iframe without File System Access API)
+        const json = serializeNativeProject(activeDoc);
+        const blob = new Blob([json], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${copyName || activeDoc.name}.psd_d`;
+        a.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+        await saveRecentProject(activeDoc);
+        loadRecentProjects().then(setRecentProjects);
+        if (!copyName) {
+          updateDocument((d) => ({ ...d, dirty: false }));
         }
-        if (picked.status === 'picked') {
-          try {
-            const format = picked.format;
-            const info: LinkedFileInfo = {
-              handle: picked.handle,
-              fileName: picked.handle.name,
-              format,
-              quality: Math.max(0.1, Math.min(1, preferences.fileHandling.defaultExportQuality / 100)),
-              includeLayers:
-                format === 'psdl' ||
-                format === 'bigtiff' ||
-                format === 'psd' ||
-                format === 'psd_d' ||
-                format === 'tiff' ||
-                format === 'pdf' ||
-                format === 'pdf-unmerged',
-              includeAlpha: true,
-            };
-            const { blob, warnings } = await exportDocumentAsBlob(activeDoc, format, {
-              quality: info.quality,
-              includeLayers: info.includeLayers,
-              includeAlpha: info.includeAlpha,
-              maxTileDim: preferences.performance.exportTileSize ?? 4096,
-              preferStreaming: preferences.performance.preferStreamingExport !== false,
-            });
-            clearAllMemoryPools();
-            await overwriteHandleWithBlob(picked.handle, blob);
-            bindDocFileHandle(activeDoc.id, info);
-            if (format === 'psdl' || format === 'psd_d' || format === 'psd' || format === 'tiff' || format === 'bigtiff' || format === 'pdf') {
-              await saveRecentProject(activeDoc);
-              loadRecentProjects().then(setRecentProjects);
-            }
-            const baseName = picked.handle.name.replace(/\.[^.]+$/, '') || activeDoc.name;
-            updateDocument((d) => ({ ...d, name: baseName, dirty: false }));
-            saveTask.complete(`Saved "${picked.handle.name}"`);
-            notify(warnings[0] ? `Saved "${picked.handle.name}" — ${warnings[0]}` : `Saved "${picked.handle.name}" — Ctrl+S will overwrite this file`);
-            return;
-          } catch (err: unknown) {
-            clearAllMemoryPools();
-            const msg = err instanceof Error ? err.message : 'Save failed.';
-            saveTask.fail(msg);
-            notify(msg, 'error');
-            return;
-          }
-        }
+        saveTask.complete(`Saved "${copyName || activeDoc.name}.psd_d"`);
+        notify(`Saved "${copyName || activeDoc.name}.psd_d"`);
+      } catch (err: unknown) {
+        clearAllMemoryPools();
+        const classified = classifySaveError(err, activeDoc.name);
+        saveTask.fail(classified.message);
+        notify(classified.message, 'error');
+      } finally {
+        savingDocIdsRef.current.delete(activeDoc.id);
       }
-
-      // Fallback download (copy save or sandboxed iframe without File System Access API)
-      const json = serializeNativeProject(activeDoc);
-      const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${copyName || activeDoc.name}.psd_d`;
-      a.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-      await saveRecentProject(activeDoc);
-      loadRecentProjects().then(setRecentProjects);
-      if (!copyName) {
-        updateDocument((d) => ({ ...d, dirty: false }));
-      }
-      saveTask.complete(`Saved "${copyName || activeDoc.name}.psd_d"`);
-      notify(`Saved "${copyName || activeDoc.name}.psd_d"`);
     },
     [
       activeDoc,
       bindDocFileHandle,
       notify,
       preferences.fileHandling.defaultExportQuality,
+      preferences.fileHandling.preserveFormatOnCtrlS,
       preferences.performance.exportTileSize,
       preferences.performance.preferStreamingExport,
       updateDocument,
@@ -2893,6 +3375,8 @@ export default function App() {
         svg: { description: 'SVG (*.SVG)', accept: { 'image/svg+xml': ['.svg'] } },
       };
 
+      let nativeSavePath: string | null = null;
+      let nativeSaveName: string | null = null;
       let fileHandle: {
         name: string;
         createWritable: () => Promise<{
@@ -2901,6 +3385,21 @@ export default function App() {
           abort?: () => Promise<void>;
         }>;
       } | null = null;
+
+      if (req.useDevicePicker && hasNativeElectronFs()) {
+        const dlg = await saveNativeFileDialog({
+          suggestedName,
+          format: req.format,
+        });
+        if (dlg !== 'unsupported') {
+          if (dlg.cancelled) return;
+          if (dlg.path && dlg.name) {
+            nativeSavePath = dlg.path;
+            nativeSaveName = dlg.name;
+          }
+        }
+      }
+
       const showPicker = (window as unknown as {
         showSaveFilePicker?: (opts: {
           suggestedName?: string;
@@ -2909,7 +3408,7 @@ export default function App() {
         }) => Promise<typeof fileHandle>;
       }).showSaveFilePicker;
 
-      if (req.useDevicePicker && typeof showPicker === 'function') {
+      if (!nativeSavePath && req.useDevicePicker && typeof showPicker === 'function') {
         const orderedTypes: PickerType[] = [
           allPickerTypes[req.format],
           ...(['psdl', 'psd_d', 'bigtiff', 'psb', 'psd', 'pdf', 'pdf-unmerged', 'tiff', 'png', 'jpg', 'webp', 'bmp', 'svg'] as ExportFormat[])
@@ -2926,7 +3425,6 @@ export default function App() {
           if (err instanceof DOMException && err.name === 'AbortError') {
             return; // User cancelled device file dialog
           }
-          // Fall back to standard download if iframe/browser disallows showSaveFilePicker
           fileHandle = null;
         }
       }
@@ -3023,9 +3521,35 @@ export default function App() {
           warnings = exported.warnings;
         }
 
-        if (streamedDirectly && fileHandle) {
+        if (blob) {
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          const headerCheck = validateDocumentBytesHeader(bytes, req.format);
+          if (!headerCheck.ok) {
+            throw new Error(headerCheck.reason || 'Generated file failed header integrity check.');
+          }
+        }
+
+        if (nativeSavePath && nativeSaveName && blob) {
+          const linkedFormat = inferFormatFromFileName(nativeSaveName) ?? req.format;
+          const writeRes = await writeNativeFileAtomic(nativeSavePath, blob, linkedFormat);
+          if (!writeRes.ok) {
+            throw Object.assign(new Error(writeRes.error || 'Atomic disk write failed'), { code: writeRes.code });
+          }
           if (!req.asCopy) {
-            const linkedFormat = inferFormatFromFileName(fileHandle.name) ?? req.format;
+            bindDocFileHandle(activeDoc.id, {
+              nativePath: nativeSavePath,
+              fileName: nativeSaveName,
+              format: linkedFormat,
+              quality: req.quality,
+              includeLayers: req.includeLayers,
+              includeAlpha: req.includeAlpha,
+            });
+          }
+          const outcome = describeSaveResult(nativeSaveName, linkedFormat, warnings, { asCopy: req.asCopy });
+          notify(outcome.warning ? `${outcome.summary} — ${outcome.warning}` : outcome.summary);
+        } else if (streamedDirectly && fileHandle) {
+          const linkedFormat = inferFormatFromFileName(fileHandle.name) ?? req.format;
+          if (!req.asCopy) {
             bindDocFileHandle(activeDoc.id, {
               handle: fileHandle as WritableFileHandleLike,
               fileName: fileHandle.name,
@@ -3035,13 +3559,14 @@ export default function App() {
               includeAlpha: req.includeAlpha,
             });
           }
-          notify(`Verified & streamed "${fileHandle.name}" directly to disk`);
+          const outcome = describeSaveResult(fileHandle.name, linkedFormat, [], { asCopy: req.asCopy });
+          notify(outcome.summary);
         } else if (fileHandle && blob) {
           const writable = await fileHandle.createWritable();
           await writable.write(blob);
           await writable.close();
+          const linkedFormat = inferFormatFromFileName(fileHandle.name) ?? req.format;
           if (!req.asCopy) {
-            const linkedFormat = inferFormatFromFileName(fileHandle.name) ?? req.format;
             bindDocFileHandle(activeDoc.id, {
               handle: fileHandle as WritableFileHandleLike,
               fileName: fileHandle.name,
@@ -3050,14 +3575,9 @@ export default function App() {
               includeLayers: req.includeLayers,
               includeAlpha: req.includeAlpha,
             });
-            notify(
-              warnings[0]
-                ? `Saved "${fileHandle.name}" — ${warnings[0]}`
-                : `Saved "${fileHandle.name}" — Ctrl+S will overwrite this file`
-            );
-          } else {
-            notify(`Saved copy "${fileHandle.name}" to device`);
           }
+          const outcome = describeSaveResult(fileHandle.name, linkedFormat, warnings, { asCopy: req.asCopy });
+          notify(outcome.warning ? `${outcome.summary} — ${outcome.warning}` : outcome.summary);
         } else if (blob) {
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
@@ -3065,7 +3585,8 @@ export default function App() {
           a.download = suggestedName;
           a.click();
           window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-          notify(warnings[0] ? `Saved "${suggestedName}" — ${warnings[0]}` : `Saved "${suggestedName}"`);
+          const outcome = describeSaveResult(suggestedName, req.format, warnings, { asCopy: req.asCopy });
+          notify(outcome.warning ? `${outcome.summary} — ${outcome.warning}` : outcome.summary);
         }
 
         if (req.format === 'psd_d' || req.format === 'psdl') {
@@ -3075,12 +3596,13 @@ export default function App() {
         if (!req.asCopy) {
           updateDocument((d) => ({
             ...d,
-            name: req.format === 'psdl' || req.format === 'psd_d' || req.format === 'psd' ? req.fileName : d.name,
+            name: req.format === 'psdl' || req.format === 'psd_d' || req.format === 'psd' || req.format === 'psb' ? req.fileName : d.name,
             dirty: false,
           }));
         }
       } catch (err: unknown) {
-        notify(err instanceof Error ? err.message : 'Save As failed.', 'error');
+        const classified = classifySaveError(err, nativeSaveName || fileHandle?.name || suggestedName);
+        notify(classified.message, 'error');
       } finally {
         clearAllMemoryPools();
       }
@@ -3096,19 +3618,66 @@ export default function App() {
     ]
   );
 
+  const computeBufferFingerprint = useCallback((buf: PixelBuffer) => {
+    const data = buf.data;
+    const len = data.length;
+    let hash = 2166136261 >>> 0;
+    const step = Math.max(4, Math.floor(len / 256) & ~3);
+    for (let i = 0; i < len; i += step) {
+      hash = Math.imul(hash ^ data[i], 16777619) >>> 0;
+      hash = Math.imul(hash ^ data[i + 1], 16777619) >>> 0;
+      hash = Math.imul(hash ^ data[i + 2], 16777619) >>> 0;
+      hash = Math.imul(hash ^ data[i + 3], 16777619) >>> 0;
+    }
+    return { w: buf.width, h: buf.height, hash };
+  }, []);
+
+  const commitInternalClipboard = useCallback(
+    (payload: ClipboardPayload, syncOsImage = true) => {
+      const tagged: ClipboardPayload = {
+        ...payload,
+        sourceDocId: payload.sourceDocId ?? activeDoc?.id,
+        sourceDocWidth: payload.sourceDocWidth ?? activeDoc?.width,
+        sourceDocHeight: payload.sourceDocHeight ?? activeDoc?.height,
+        copiedAt: Date.now(),
+      };
+      clipboardRef.current = tagged;
+      setClipboardBuffer(tagged);
+      if (syncOsImage && tagged.buffer && tagged.buffer.width >= 1 && tagged.buffer.height >= 1 && !tagged.path) {
+        lastInternalCopyFingerprintRef.current = {
+          ...computeBufferFingerprint(tagged.buffer),
+          ts: tagged.copiedAt ?? Date.now(),
+        };
+        // Non-blocking async write of lossless PNG (with full alpha channel) to OS clipboard
+        void writeBufferToSystemClipboard(tagged.buffer);
+      } else {
+        lastInternalCopyFingerprintRef.current = null;
+      }
+    },
+    [activeDoc?.height, activeDoc?.id, activeDoc?.width, computeBufferFingerprint]
+  );
+
   const handleCopy = useCallback(() => {
-    if (!activeDoc) return;
+    if (!activeDoc) {
+      notify('Open a document first before copying.', 'error');
+      return;
+    }
     const isPathTool = ['pen', 'freeform-pen', 'curvature-pen', 'path-select', 'direct-select'].includes(activeTool);
     const activePath =
       activeDoc.paths.find((p) => p.id === activeDoc.activePathId) ??
       activeDoc.paths[activeDoc.paths.length - 1];
     if (isPathTool && !activeDoc.selection && activePath && activePath.points.length > 0) {
-      setClipboardBuffer({
-        buffer: createPixelBuffer(1, 1),
-        offsetX: 0,
-        offsetY: 0,
-        path: { ...activePath, points: activePath.points.map((p) => ({ ...p })) },
-      });
+      commitInternalClipboard(
+        {
+          buffer: createPixelBuffer(1, 1),
+          offsetX: 0,
+          offsetY: 0,
+          path: { ...activePath, points: activePath.points.map((p) => ({ ...p })) },
+          sourceName: activePath.name,
+          kind: 'path',
+        },
+        false
+      );
       notify(`Copied path "${activePath.name}" to clipboard`);
       return;
     }
@@ -3119,7 +3688,15 @@ export default function App() {
         notify('Selected mask area is empty', 'error');
         return;
       }
-      setClipboardBuffer({ buffer, offsetX: 0, offsetY: 0, isMask: true });
+      const trimmed = trimTransparentBounds(buffer, 0, 0);
+      commitInternalClipboard({
+        buffer: trimmed.buffer,
+        offsetX: trimmed.offsetX,
+        offsetY: trimmed.offsetY,
+        isMask: true,
+        sourceName: `${activeLayer.name} Mask`,
+        kind: 'mask',
+      });
       notify('Copied mask selection to clipboard');
       return;
     }
@@ -3132,7 +3709,14 @@ export default function App() {
           notify('Selected area on active layer is empty', 'error');
           return;
         }
-        setClipboardBuffer({ buffer, offsetX: 0, offsetY: 0 });
+        const trimmed = trimTransparentBounds(buffer, 0, 0);
+        commitInternalClipboard({
+          buffer: trimmed.buffer,
+          offsetX: trimmed.offsetX,
+          offsetY: trimmed.offsetY,
+          sourceName: activeLayer.name,
+          kind: 'image',
+        });
       } else {
         const { buffer, hasContent } = extractSelectionPixels(
           activeLayer.pixels,
@@ -3144,9 +3728,19 @@ export default function App() {
           notify(activeDoc.selection ? 'Selected area on active layer is empty' : 'Active layer has no pixels to copy', 'error');
           return;
         }
-        setClipboardBuffer({ buffer, offsetX: activeLayer.transform.x, offsetY: activeLayer.transform.y });
+        const trimmed = activeDoc.selection
+          ? trimTransparentBounds(buffer, activeLayer.transform.x, activeLayer.transform.y)
+          : { buffer, offsetX: activeLayer.transform.x, offsetY: activeLayer.transform.y };
+        commitInternalClipboard({
+          buffer: trimmed.buffer,
+          offsetX: trimmed.offsetX,
+          offsetY: trimmed.offsetY,
+          layer: activeDoc.selection ? undefined : cloneLayer(activeLayer),
+          sourceName: activeLayer.name,
+          kind: activeDoc.selection ? 'image' : 'layer',
+        });
       }
-      notify('Copied selection to clipboard');
+      notify(activeDoc.selection ? 'Copied selection to clipboard' : `Copied "${activeLayer.name}" to clipboard`);
       return;
     }
 
@@ -3158,10 +3752,24 @@ export default function App() {
           notify('Selected area on active layer is empty', 'error');
           return;
         }
-        setClipboardBuffer({ buffer, offsetX: 0, offsetY: 0 });
+        const trimmed = trimTransparentBounds(buffer, 0, 0);
+        commitInternalClipboard({
+          buffer: trimmed.buffer,
+          offsetX: trimmed.offsetX,
+          offsetY: trimmed.offsetY,
+          sourceName: activeLayer.name,
+          kind: 'image',
+        });
         notify('Copied layer selection to clipboard');
       } else {
-        setClipboardBuffer({ buffer: raster, offsetX: 0, offsetY: 0, layer: cloneLayer(activeLayer) });
+        commitInternalClipboard({
+          buffer: raster,
+          offsetX: activeLayer.transform.x,
+          offsetY: activeLayer.transform.y,
+          layer: cloneLayer(activeLayer),
+          sourceName: activeLayer.name,
+          kind: 'layer',
+        });
         notify(`Copied "${activeLayer.name}" to clipboard`);
       }
       return;
@@ -3174,9 +3782,16 @@ export default function App() {
       notify('Selected area is empty', 'error');
       return;
     }
-    setClipboardBuffer({ buffer, offsetX: 0, offsetY: 0 });
+    const trimmed = trimTransparentBounds(buffer, 0, 0);
+    commitInternalClipboard({
+      buffer: trimmed.buffer,
+      offsetX: trimmed.offsetX,
+      offsetY: trimmed.offsetY,
+      sourceName: activeLayer?.name ?? 'Copied Selection',
+      kind: 'image',
+    });
     notify('Copied selection to clipboard');
-  }, [activeDoc, activeLayer, activeTool, getTargetBufferForProcessing, notify]);
+  }, [activeDoc, activeLayer, activeTool, commitInternalClipboard, getTargetBufferForProcessing, notify]);
 
   const insertPastedLayerAboveActive = useCallback(
     (pasted: Layer, historyLabel: string) => {
@@ -3191,45 +3806,204 @@ export default function App() {
     [updateDocument]
   );
 
-  const handlePaste = useCallback(() => {
-    const clip = clipboardRef.current ?? clipboardBuffer;
-    if (!clip || !activeDoc) return;
-    if (clip.path) {
-      const pastedPath = {
-        ...clip.path,
-        id: `path_paste_${Date.now()}`,
-        name: `${clip.path.name} copy`,
-        points: clip.path.points.map((p) => ({ ...p })),
-      };
-      updateDocument((d) => ({ ...d, paths: [...d.paths, pastedPath], activePathId: pastedPath.id }), 'Paste Path');
-      notify(`Pasted path "${pastedPath.name}"`);
-      return;
-    }
-    if (clip.layer) {
-      const cloned = cloneLayer(clip.layer);
-      cloned.id = `layer_paste_${Date.now()}`;
-      cloned.parentId = activeLayer?.parentId ?? null;
-      insertPastedLayerAboveActive(cloned, 'Paste Layer');
-      notify(`Pasted "${cloned.name}"`);
-      return;
-    }
-    const pasted: Layer = {
-      id: `layer_paste_${Date.now()}`,
-      name: 'Pasted Layer',
-      type: 'pixel',
-      visible: true,
-      locked: false,
-      opacity: 100,
-      fillOpacity: 100,
-      blendMode: 'normal',
-      parentId: activeLayer?.parentId ?? null,
-      clippingMask: false,
-      transform: { ...defaultTransform(), x: clip.offsetX, y: clip.offsetY },
-      pixels: clonePixelBuffer(clip.buffer),
-      styles: {},
-    };
-    insertPastedLayerAboveActive(pasted, 'Paste Layer');
-  }, [activeDoc, activeLayer?.parentId, clipboardBuffer, insertPastedLayerAboveActive, notify, updateDocument]);
+  const handlePasteInternal = useCallback(
+    (mode: 'normal' | 'in-place' | 'into' = 'normal') => {
+      const clip = clipboardRef.current ?? clipboardBuffer;
+      if (!clip || !activeDoc) return false;
+      const historyLabel = mode === 'in-place' ? 'Paste in Place' : mode === 'into' ? 'Paste Into' : 'Paste Layer';
+
+      if (clip.path) {
+        const pastedPath = {
+          ...clip.path,
+          id: `path_paste_${Date.now()}`,
+          name: `${clip.path.name} Copy`,
+          points: clip.path.points.map((p) => ({ ...p })),
+        };
+        updateDocument((d) => ({ ...d, paths: [...d.paths, pastedPath], activePathId: pastedPath.id }), 'Paste Path');
+        notify(`Pasted path "${pastedPath.name}"`);
+        return true;
+      }
+
+      if (mode === 'into' && !activeDoc.selection) {
+        notify('Make a selection first to use Paste Into (Ctrl+Alt+Shift+V).', 'error');
+        return true;
+      }
+
+      if (clip.layer) {
+        const cloned = cloneLayer(clip.layer);
+        cloned.id = `layer_paste_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+        cloned.parentId = activeLayer?.parentId ?? null;
+        if (mode === 'into' && activeDoc.selection) {
+          cloned.mask = createPasteIntoSelectionMask(activeDoc.selection, activeDoc.width, activeDoc.height);
+          cloned.maskEnabled = true;
+        }
+        // Preserve full dimensions, transparency, blend mode, styles, and proportions when pasting between documents
+        if (mode === 'normal' && clip.sourceDocId && clip.sourceDocId !== activeDoc.id) {
+          const bw = cloned.pixels?.width ?? cloned.shape?.width ?? activeDoc.width * 0.25;
+          const bh = cloned.pixels?.height ?? cloned.shape?.height ?? activeDoc.height * 0.25;
+          cloned.transform = {
+            ...cloned.transform,
+            x: Math.round((activeDoc.width - bw) / 2),
+            y: Math.round((activeDoc.height - bh) / 2),
+          };
+        }
+        insertPastedLayerAboveActive(cloned, historyLabel);
+        pasteTransformSnapshotRef.current = { layerId: cloned.id, transform: { ...cloned.transform } };
+        setFreeTransformActive(true);
+        notify(`Pasted "${cloned.name}"${mode === 'in-place' ? ' in Place' : mode === 'into' ? ' into Selection' : ''}`);
+        return true;
+      }
+
+      const { layer } = createPastedImageLayer(
+        clonePixelBuffer(clip.buffer),
+        activeDoc.width,
+        activeDoc.height,
+        {
+          name: clip.sourceName || 'Pasted Image',
+          parentId: activeLayer?.parentId ?? null,
+          inPlace: mode === 'in-place',
+          offsetX: clip.offsetX,
+          offsetY: clip.offsetY,
+          preserveExactScale: true,
+          selectionMask: mode === 'into' ? activeDoc.selection : null,
+        }
+      );
+      insertPastedLayerAboveActive(layer, historyLabel);
+      pasteTransformSnapshotRef.current = { layerId: layer.id, transform: { ...layer.transform } };
+      setFreeTransformActive(true);
+      notify(`Pasted "${layer.name}"${mode === 'in-place' ? ' in Place' : mode === 'into' ? ' into Selection' : ''} — Enter to confirm, Esc to cancel transform`);
+      return true;
+    },
+    [activeDoc, activeLayer?.parentId, clipboardBuffer, insertPastedLayerAboveActive, notify, updateDocument]
+  );
+
+  const applyExternalClipboardResult = useCallback(
+    (res: ClipboardReadResult, mode: 'normal' | 'in-place' | 'into' = 'normal') => {
+      if (!activeDoc) {
+        notify('Open or create a document first to paste.', 'error');
+        return;
+      }
+      if (!res.ok) {
+        notify(res.message, 'error');
+        return;
+      }
+
+      if (mode === 'into' && !activeDoc.selection) {
+        notify('Make a selection first to use Paste Into (Ctrl+Alt+Shift+V).', 'error');
+        return;
+      }
+
+      const historyLabel = mode === 'in-place' ? 'Paste in Place' : mode === 'into' ? 'Paste Into' : 'Paste Clipboard Image';
+
+      if (res.kind === 'text' && res.text) {
+        const fontSize = Math.max(18, Math.min(72, Math.round(activeDoc.height * 0.045)));
+        const textLayer: Layer = {
+          id: `layer_paste_txt_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          name: res.text.slice(0, 28) || 'Clipboard Text',
+          type: 'text',
+          visible: true,
+          locked: false,
+          opacity: 100,
+          fillOpacity: 100,
+          blendMode: 'normal',
+          parentId: activeLayer?.parentId ?? null,
+          clippingMask: false,
+          transform: { ...defaultTransform(), x: Math.round(activeDoc.width * 0.15), y: Math.round(activeDoc.height * 0.45) },
+          text: {
+            ...defaultTextStyle,
+            text: res.text,
+            fontSize,
+            color: foregroundColor,
+          },
+          mask: mode === 'into' && activeDoc.selection ? createPasteIntoSelectionMask(activeDoc.selection, activeDoc.width, activeDoc.height) : undefined,
+          maskEnabled: mode === 'into' && Boolean(activeDoc.selection),
+          styles: {},
+        };
+        insertPastedLayerAboveActive(textLayer, historyLabel);
+        pasteTransformSnapshotRef.current = { layerId: textLayer.id, transform: { ...textLayer.transform } };
+        setFreeTransformActive(true);
+        notify(`Pasted text layer "${textLayer.name}"`);
+        return;
+      }
+
+      if (!res.buffer) {
+        notify('Clipboard did not contain valid image data.', 'error');
+        return;
+      }
+
+      // Compute visible viewport center in document coordinates when canvas is panned/zoomed
+      const viewportCenterX = activeDoc.width / 2 - activeDoc.panX / Math.max(0.05, activeDoc.zoom);
+      const viewportCenterY = activeDoc.height / 2 - activeDoc.panY / Math.max(0.05, activeDoc.zoom);
+      const clampedCx = Math.max(0, Math.min(activeDoc.width, viewportCenterX));
+      const clampedCy = Math.max(0, Math.min(activeDoc.height, viewportCenterY));
+
+      const { layer, placement } = createPastedImageLayer(res.buffer, activeDoc.width, activeDoc.height, {
+        name: res.sourceName || (res.kind === 'svg' ? 'Pasted Graphic' : 'Pasted Image'),
+        parentId: activeLayer?.parentId ?? null,
+        inPlace: mode === 'in-place',
+        offsetX: 0,
+        offsetY: 0,
+        preserveExactScale: false,
+        viewportCenterX: clampedCx,
+        viewportCenterY: clampedCy,
+        selectionMask: mode === 'into' ? activeDoc.selection : null,
+      });
+
+      insertPastedLayerAboveActive(layer, historyLabel);
+      pasteTransformSnapshotRef.current = { layerId: layer.id, transform: { ...layer.transform } };
+      setFreeTransformActive(true);
+
+      const scaleNote = placement.wasScaledToFit ? ` (fit ${Math.round(placement.scaleX * 100)}%, original ${res.buffer.width}×${res.buffer.height}px preserved)` : ` (${res.buffer.width}×${res.buffer.height}px)`;
+      notify(`Pasted "${layer.name}"${scaleNote} — Enter to confirm, Esc to cancel transform`);
+    },
+    [activeDoc, activeLayer?.parentId, defaultTextStyle, foregroundColor, insertPastedLayerAboveActive, notify]
+  );
+
+  const handlePaste = useCallback(
+    async (mode: 'normal' | 'in-place' | 'into' = 'normal') => {
+      if (!activeDoc) {
+        notify('Open or create a document first to paste.', 'error');
+        return;
+      }
+      const sysRes = await readSystemClipboard();
+      if (sysRes.ok && sysRes.buffer) {
+        const lastFp = lastInternalCopyFingerprintRef.current;
+        const sysFp = computeBufferFingerprint(sysRes.buffer);
+        const matchesInternal =
+          Boolean(lastFp) &&
+          Boolean(clipboardRef.current) &&
+          lastFp!.w === sysFp.w &&
+          lastFp!.h === sysFp.h &&
+          lastFp!.hash === sysFp.hash;
+        if (matchesInternal) {
+          handlePasteInternal(mode);
+          return;
+        }
+        applyExternalClipboardResult(sysRes, mode);
+        return;
+      }
+      if (sysRes.ok && sysRes.kind === 'text') {
+        if (clipboardRef.current && clipboardRef.current.copiedAt && Date.now() - clipboardRef.current.copiedAt < 60_000 && clipboardRef.current.kind !== 'text') {
+          handlePasteInternal(mode);
+          return;
+        }
+        applyExternalClipboardResult(sysRes, mode);
+        return;
+      }
+      // If system clipboard failed (permission denied or empty), preserve internal Photoshop D clipboard paste seamlessly
+      if (handlePasteInternal(mode)) return;
+      notify(!sysRes.ok ? sysRes.message : 'Clipboard did not contain valid image or text data.', 'error');
+    },
+    [activeDoc, applyExternalClipboardResult, computeBufferFingerprint, handlePasteInternal, notify]
+  );
+
+  const handlePasteInPlace = useCallback(() => {
+    void handlePaste('in-place');
+  }, [handlePaste]);
+
+  const handlePasteInto = useCallback(() => {
+    void handlePaste('into');
+  }, [handlePaste]);
 
   const handleCut = useCallback(() => {
     if (!activeDoc || !activeLayer) return;
@@ -3243,12 +4017,17 @@ export default function App() {
       activeDoc.paths.find((p) => p.id === activeDoc.activePathId) ??
       activeDoc.paths[activeDoc.paths.length - 1];
     if (isPathTool && !activeDoc.selection && activePath && activePath.points.length > 0) {
-      setClipboardBuffer({
-        buffer: createPixelBuffer(1, 1),
-        offsetX: 0,
-        offsetY: 0,
-        path: { ...activePath, points: activePath.points.map((p) => ({ ...p })) },
-      });
+      commitInternalClipboard(
+        {
+          buffer: createPixelBuffer(1, 1),
+          offsetX: 0,
+          offsetY: 0,
+          path: { ...activePath, points: activePath.points.map((p) => ({ ...p })) },
+          sourceName: activePath.name,
+          kind: 'path',
+        },
+        false
+      );
       updateDocument((d) => {
         const nextPaths = d.paths.filter((p) => p.id !== activePath.id);
         return {
@@ -3267,7 +4046,15 @@ export default function App() {
         notify('Selected mask area is empty', 'error');
         return;
       }
-      setClipboardBuffer({ buffer: copiedMask, offsetX: 0, offsetY: 0, isMask: true });
+      const trimmed = trimTransparentBounds(copiedMask, 0, 0);
+      commitInternalClipboard({
+        buffer: trimmed.buffer,
+        offsetX: trimmed.offsetX,
+        offsetY: trimmed.offsetY,
+        isMask: true,
+        sourceName: `${activeLayer.name} Mask`,
+        kind: 'mask',
+      });
       const clearedMask = fillSelectionPixels(activeLayer.mask, '#000000', 100, activeDoc.selection, 0, 0);
       updateLayer(activeLayer.id, (l) => ({ ...l, mask: clearedMask, maskEnabled: true }), 'Cut Mask Selection');
       notify('Cut mask selection to clipboard');
@@ -3282,7 +4069,14 @@ export default function App() {
           notify('Could not cut — the selected area on the active layer is empty', 'error');
           return;
         }
-        setClipboardBuffer({ buffer: copied, offsetX: 0, offsetY: 0 });
+        const trimmed = trimTransparentBounds(copied, 0, 0);
+        commitInternalClipboard({
+          buffer: trimmed.buffer,
+          offsetX: trimmed.offsetX,
+          offsetY: trimmed.offsetY,
+          sourceName: activeLayer.name,
+          kind: 'image',
+        });
         updateLayer(activeLayer.id, (l) => ({ ...l, pixels: remaining, transform: defaultTransform() }), 'Cut Selection');
       } else {
         const { copied, remaining, hasContent } = applySelectionCutOnBuffer(
@@ -3300,7 +4094,14 @@ export default function App() {
           );
           return;
         }
-        setClipboardBuffer({ buffer: copied, offsetX: activeLayer.transform.x, offsetY: activeLayer.transform.y });
+        const trimmed = trimTransparentBounds(copied, activeLayer.transform.x, activeLayer.transform.y);
+        commitInternalClipboard({
+          buffer: trimmed.buffer,
+          offsetX: trimmed.offsetX,
+          offsetY: trimmed.offsetY,
+          sourceName: activeLayer.name,
+          kind: 'image',
+        });
         updateLayer(activeLayer.id, (l) => ({ ...l, pixels: remaining }), 'Cut Selection');
       }
       notify('Cut selection to clipboard');
@@ -3315,7 +4116,14 @@ export default function App() {
           notify('Could not cut — the selected area on the active layer is empty', 'error');
           return;
         }
-        setClipboardBuffer({ buffer: copied, offsetX: 0, offsetY: 0 });
+        const trimmed = trimTransparentBounds(copied, 0, 0);
+        commitInternalClipboard({
+          buffer: trimmed.buffer,
+          offsetX: trimmed.offsetX,
+          offsetY: trimmed.offsetY,
+          sourceName: activeLayer.name,
+          kind: 'image',
+        });
         updateLayer(
           activeLayer.id,
           (l) => ({ ...l, type: 'pixel', pixels: remaining, transform: defaultTransform() }),
@@ -3323,7 +4131,14 @@ export default function App() {
         );
         notify('Cut selection from layer');
       } else {
-        setClipboardBuffer({ buffer: raster, offsetX: 0, offsetY: 0, layer: cloneLayer(activeLayer) });
+        commitInternalClipboard({
+          buffer: raster,
+          offsetX: activeLayer.transform.x,
+          offsetY: activeLayer.transform.y,
+          layer: cloneLayer(activeLayer),
+          sourceName: activeLayer.name,
+          kind: 'layer',
+        });
         const cutId = activeLayer.id;
         const cutName = activeLayer.name;
         updateDocument((d) => {
@@ -3361,7 +4176,7 @@ export default function App() {
     if (activeLayer.type === 'group') {
       notify('Select a layer inside the group to cut', 'error');
     }
-  }, [activeDoc, activeLayer, activeTool, notify, updateDocument, updateLayer]);
+  }, [activeDoc, activeLayer, activeTool, commitInternalClipboard, notify, updateDocument, updateLayer]);
 
   const handleCopyMerged = useCallback(() => {
     if (!activeDoc) return;
@@ -3378,43 +4193,85 @@ export default function App() {
       notify('Selected area is empty', 'error');
       return;
     }
-    setClipboardBuffer({ buffer, offsetX: 0, offsetY: 0 });
+    const trimmed = trimTransparentBounds(buffer, 0, 0);
+    commitInternalClipboard({
+      buffer: trimmed.buffer,
+      offsetX: trimmed.offsetX,
+      offsetY: trimmed.offsetY,
+      sourceName: 'Merged Copy',
+      kind: 'image',
+    });
     notify('Copied merged visible layers');
-  }, [activeDoc, notify]);
+  }, [activeDoc, commitInternalClipboard, notify]);
 
-  const handlePasteInPlace = useCallback(() => {
-    const clip = clipboardRef.current ?? clipboardBuffer;
-    if (!clip || !activeDoc) return;
-    if (clip.path) {
-      handlePaste();
-      return;
-    }
-    if (clip.layer) {
-      const cloned = cloneLayer(clip.layer);
-      cloned.id = `layer_paste_${Date.now()}`;
-      cloned.parentId = activeLayer?.parentId ?? null;
-      insertPastedLayerAboveActive(cloned, 'Paste in Place');
-      notify(`Pasted "${cloned.name}" in Place`);
-      return;
-    }
-    const pasted: Layer = {
-      id: `layer_paste_${Date.now()}`,
-      name: 'Pasted Layer',
-      type: 'pixel',
-      visible: true,
-      locked: false,
-      opacity: 100,
-      fillOpacity: 100,
-      blendMode: 'normal',
-      parentId: activeLayer?.parentId ?? null,
-      clippingMask: false,
-      transform: { ...defaultTransform(), x: clip.offsetX, y: clip.offsetY },
-      pixels: clonePixelBuffer(clip.buffer),
-      styles: {},
+  // Native browser `paste` listener: receives Google Chrome "Copy Image", Windows Snipping Tool,
+  // File Explorer, SVG, HTML, and text directly with zero browser permission popups!
+  useEffect(() => {
+    const onNativePaste = (e: ClipboardEvent) => {
+      if (showHome || !activeDoc || showAdminAuthGate || showAdminModal || activeModal || isEditingText || !licenseValid) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) {
+        return;
+      }
+
+      const pending = pendingPasteIntentRef.current;
+      const mode: 'normal' | 'in-place' | 'into' = pending?.mode ?? 'normal';
+      if (pending?.timer !== null && pending?.timer !== undefined) {
+        window.clearTimeout(pending.timer);
+      }
+      pendingPasteIntentRef.current = null;
+
+      e.preventDefault();
+      void (async () => {
+        const res = await extractFromPasteEventData(e.clipboardData);
+        if (res.ok && res.buffer) {
+          const lastFp = lastInternalCopyFingerprintRef.current;
+          const sysFp = computeBufferFingerprint(res.buffer);
+          const matchesInternal =
+            Boolean(lastFp) &&
+            Boolean(clipboardRef.current) &&
+            lastFp!.w === sysFp.w &&
+            lastFp!.h === sysFp.h &&
+            lastFp!.hash === sysFp.hash;
+          if (matchesInternal) {
+            handlePasteInternal(mode);
+            return;
+          }
+          applyExternalClipboardResult(res, mode);
+          return;
+        }
+        if (res.ok && res.kind === 'text') {
+          if (
+            clipboardRef.current &&
+            clipboardRef.current.copiedAt &&
+            Date.now() - clipboardRef.current.copiedAt < 60_000 &&
+            clipboardRef.current.kind !== 'text'
+          ) {
+            handlePasteInternal(mode);
+            return;
+          }
+          applyExternalClipboardResult(res, mode);
+          return;
+        }
+        if (handlePasteInternal(mode)) return;
+        notify(!res.ok ? res.message : 'Clipboard did not contain valid image or text data.', 'error');
+      })();
     };
-    insertPastedLayerAboveActive(pasted, 'Paste in Place');
-    notify('Pasted in Place');
-  }, [activeDoc, activeLayer?.parentId, clipboardBuffer, handlePaste, insertPastedLayerAboveActive, notify]);
+    window.addEventListener('paste', onNativePaste);
+    return () => window.removeEventListener('paste', onNativePaste);
+  }, [
+    activeDoc,
+    activeModal,
+    applyExternalClipboardResult,
+    computeBufferFingerprint,
+    handlePasteInternal,
+    isEditingText,
+    licenseValid,
+    notify,
+    showAdminAuthGate,
+    showAdminModal,
+    showHome,
+  ]);
 
   const handleLayerViaCut = useCallback(() => {
     if (!activeDoc || !activeLayer) {
@@ -4184,6 +5041,11 @@ export default function App() {
       if (e.key === 'Escape') {
         if (freeTransformActive) {
           e.preventDefault();
+          const snap = pasteTransformSnapshotRef.current;
+          if (snap) {
+            updateLayer(snap.layerId, (l) => ({ ...l, transform: { ...snap.transform } }), 'Cancel Transform');
+            pasteTransformSnapshotRef.current = null;
+          }
           setFreeTransformActive(false);
           return;
         }
@@ -4206,6 +5068,7 @@ export default function App() {
         }
         if (freeTransformActive) {
           e.preventDefault();
+          pasteTransformSnapshotRef.current = null;
           setFreeTransformActive(false);
           notify('Applied Transform');
           return;
@@ -4324,17 +5187,7 @@ export default function App() {
         }
         if (!alt && !shift && key === 'w' && activeDoc) {
           e.preventDefault();
-          setDocuments((list) => {
-            if (list.length <= 1) {
-              setShowHome(true);
-              return list;
-            }
-            const cur = list.find((d) => d.id === activeDoc.id);
-            if (cur) setDeletedDocuments((prev) => [cur, ...prev.filter((x) => x.id !== cur.id)].slice(0, 12));
-            const remaining = list.filter((d) => d.id !== activeDoc.id);
-            setActiveDocId(remaining[0].id);
-            return remaining;
-          });
+          requestCloseDocument(activeDoc.id);
           return;
         }
         if (!alt && !shift && key === 'p') {
@@ -4378,14 +5231,38 @@ export default function App() {
           handleCopy();
           return;
         }
+        if (shift && alt && key === 'v') {
+          // Allow native `paste` event to run first (reads Chrome/Snipping Tool directly without permission prompts)
+          if (pendingPasteIntentRef.current?.timer) window.clearTimeout(pendingPasteIntentRef.current.timer);
+          const timer = window.setTimeout(() => {
+            if (pendingPasteIntentRef.current?.mode === 'into') {
+              pendingPasteIntentRef.current = null;
+              handlePasteInto();
+            }
+          }, 80);
+          pendingPasteIntentRef.current = { mode: 'into', timer };
+          return;
+        }
         if (shift && !alt && key === 'v') {
-          e.preventDefault();
-          handlePasteInPlace();
+          if (pendingPasteIntentRef.current?.timer) window.clearTimeout(pendingPasteIntentRef.current.timer);
+          const timer = window.setTimeout(() => {
+            if (pendingPasteIntentRef.current?.mode === 'in-place') {
+              pendingPasteIntentRef.current = null;
+              handlePasteInPlace();
+            }
+          }, 80);
+          pendingPasteIntentRef.current = { mode: 'in-place', timer };
           return;
         }
         if (!alt && !shift && key === 'v') {
-          e.preventDefault();
-          handlePaste();
+          if (pendingPasteIntentRef.current?.timer) window.clearTimeout(pendingPasteIntentRef.current.timer);
+          const timer = window.setTimeout(() => {
+            if (pendingPasteIntentRef.current?.mode === 'normal') {
+              pendingPasteIntentRef.current = null;
+              void handlePaste('normal');
+            }
+          }, 80);
+          pendingPasteIntentRef.current = { mode: 'normal', timer };
           return;
         }
         if (!alt && !shift && key === 'x') {
@@ -4975,8 +5852,8 @@ export default function App() {
     activeDoc, activeLayer, activeModal, activeTool, applyProcessedBufferToActive, backgroundColor,
     computeFitZoom, cropPending, foregroundColor, freeTransformActive, getTargetBufferForProcessing, handleTriggerFreeTransform, isEditingText,
     handleAddLayer, handleApplyCrop, handleCopy, handleCopyMerged, handleCut, handleDeleteLayer, handleDuplicateLayer, handleFlattenImage,
-    handleLayerViaCut, handleMergeDown, handleMoveLayerOrder, handlePaste, handlePasteInPlace, handleRedo, handleSaveNative, handleTriggerOpenFile, handleUndo,
-    handleUngroupActive, licenseValid, notify, showAdminAuthGate, showAdminModal, showHome, updateDocument, updateLayer, visiblePanels,
+    handleLayerViaCut, handleMergeDown, handleMoveLayerOrder, handlePaste, handlePasteInPlace, handlePasteInto, handleRedo, handleSaveNative, handleTriggerOpenFile, handleUndo,
+    handleUngroupActive, licenseValid, notify, requestCloseDocument, showAdminAuthGate, showAdminModal, showHome, updateDocument, updateLayer, visiblePanels,
   ]);
 
   const togglePanel = (id: PanelId) => {
@@ -5044,12 +5921,7 @@ export default function App() {
           shortcut: 'Ctrl+W',
           action: () => {
             const cur = activeDocRef.current;
-            const list = docsRef.current;
-            if (!cur || list.length <= 1) return;
-            setDeletedDocuments((prev) => [cur, ...prev.filter((x) => x.id !== cur.id)].slice(0, 12));
-            const remaining = list.filter((d) => d.id !== cur.id);
-            setDocuments(remaining);
-            setActiveDocId(remaining[0].id);
+            if (cur) requestCloseDocument(cur.id);
           },
         },
         { divider: true, label: '' },
@@ -5088,8 +5960,10 @@ export default function App() {
         { divider: true, label: '' },
         { label: 'Cut', shortcut: 'Ctrl+X', action: handleCut },
         { label: 'Copy', shortcut: 'Ctrl+C', action: handleCopy },
-        { label: 'Paste', shortcut: 'Ctrl+V', disabled: !clipNow, action: handlePaste },
-        { label: 'Paste Special (In Place)', shortcut: 'Ctrl+Shift+V', disabled: !clipNow, action: handlePasteInPlace },
+        { label: 'Copy Merged', shortcut: 'Ctrl+Shift+C', action: handleCopyMerged },
+        { label: 'Paste', shortcut: 'Ctrl+V', disabled: !docNow, action: () => void handlePaste('normal') },
+        { label: 'Paste Special (In Place)', shortcut: 'Ctrl+Shift+V', disabled: !docNow, action: handlePasteInPlace },
+        { label: 'Paste Into Selection', shortcut: 'Ctrl+Alt+Shift+V', disabled: !docNow || !docNow.selection, action: handlePasteInto },
         {
           label: 'Clear',
           shortcut: 'Del',
@@ -6047,10 +6921,7 @@ export default function App() {
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setDeletedDocuments((prev) => [d, ...prev.filter((x) => x.id !== d.id)].slice(0, 12));
-                  const rem = documents.filter((x) => x.id !== d.id);
-                  setDocuments(rem);
-                  if (activeDocId === d.id) setActiveDocId(rem[0].id);
+                  requestCloseDocument(d.id);
                 }}
                 className="hover:text-red-400"
               >
@@ -6108,6 +6979,7 @@ export default function App() {
           freeTransformActive={freeTransformActive}
           beforeAfter={beforeAfter}
           splitView={splitView}
+          livePreviewActive={isLiveEffectPreview}
           infoPanelOpen={visiblePanels.includes('info')}
           onUpdateDocument={updateDocument}
           onCommitPixelEdit={handleCommitPixelEdit}
@@ -6125,21 +6997,7 @@ export default function App() {
           onEditingTextChange={setIsEditingText}
           onContextAction={(cmd) => {
             if (cmd.startsWith('path:')) {
-              handlePathCommand(
-                cmd.slice(5) as
-                  | 'create-vector-mask'
-                  | 'delete-path'
-                  | 'define-custom-shape'
-                  | 'make-selection'
-                  | 'fill-path'
-                  | 'stroke-path'
-                  | 'clipping-path'
-                  | 'free-transform-points'
-                  | 'copy-path'
-                  | 'copy-complete-stroke'
-                  | 'paste-path'
-                  | 'paste-complete-stroke'
-              );
+              handlePathCommand(cmd.slice(5) as PathCommandId);
               return;
             }
             if (cmd === 'free-transform') setFreeTransformActive(true);
@@ -6397,6 +7255,36 @@ export default function App() {
           </button>
           <span ref={footerCoordsRef} className="whitespace-nowrap">X: 0  Y: 0</span>
           <span className="hidden sm:inline whitespace-nowrap">Layers: {activeDoc.layers.length}</span>
+          {(() => {
+            const perfSpec = getPerformanceModeSpec(preferences.performance.performanceMode);
+            return (
+              <select
+                aria-label="Performance Mode"
+                title={perfSpec.description}
+                value={perfSpec.id}
+                onChange={(e) => {
+                  const nextMode = e.target.value as 'low-end' | 'balanced' | 'high-quality';
+                  setPreferences((p) => {
+                    const next: AppPreferences = {
+                      ...p,
+                      performance: {
+                        ...p.performance,
+                        performanceMode: nextMode,
+                      },
+                    };
+                    savePreferences(next);
+                    return next;
+                  });
+                  notify(`Performance preset: ${getPerformanceModeSpec(nextMode).shortLabel}`);
+                }}
+                className="bg-[#252830] hover:bg-[#323642] border border-[#323640] rounded px-1.5 py-0.5 text-[10px] text-[#cbd5e1] cursor-pointer outline-none"
+              >
+                <option value="low-end">Mode A: Lightweight</option>
+                <option value="balanced">Mode B: Balanced</option>
+                <option value="high-quality">Mode C: Pro Quality</option>
+              </select>
+            );
+          })()}
           {(() => {
             const running = bgTasks.filter((t) => t.status === 'running');
             const topTask = running[0];
@@ -7472,6 +8360,65 @@ export default function App() {
           )}
         </DraggableModalShell>
       )}
+      {confirmCloseDocId && (() => {
+        const closingDoc = documents.find((d) => d.id === confirmCloseDocId);
+        if (!closingDoc) return null;
+        return (
+          <div className="fixed inset-0 z-[1200] bg-black/60 flex items-center justify-center p-4">
+            <div
+              role="dialog"
+              aria-label="Unsaved Changes"
+              className="bg-[#1c1e24] border border-[#3a3f4b] rounded-lg shadow-2xl w-full max-w-md p-5 text-[12.5px] text-[#e5e7eb] space-y-4"
+            >
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <h3 className="font-semibold text-[14px] text-white">Save changes to &ldquo;{closingDoc.name}&rdquo; before closing?</h3>
+                  <p className="text-[#9ca3af] text-[11.5px]">
+                    If you close without saving, your recent edits since the last save will be lost.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setConfirmCloseDocId(null)}
+                  className="px-3.5 py-1.5 rounded bg-[#272a33] hover:bg-[#323642] text-[#e5e7eb] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const id = closingDoc.id;
+                    setConfirmCloseDocId(null);
+                    performCloseDocument(id);
+                  }}
+                  className="px-3.5 py-1.5 rounded bg-[#2b2e37] hover:bg-red-900/60 border border-[#3a3f4b] text-red-300 cursor-pointer"
+                >
+                  Don&apos;t Save
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const id = closingDoc.id;
+                    setConfirmCloseDocId(null);
+                    setActiveDocId(id);
+                    await handleSaveNative();
+                    const latest = docsRef.current.find((x) => x.id === id);
+                    if (!latest?.dirty) {
+                      performCloseDocument(id);
+                    }
+                  }}
+                  className="px-4 py-1.5 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-medium cursor-pointer"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
         </>
       )}
     </div>

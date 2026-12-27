@@ -12,12 +12,16 @@ export interface WritableFileHandleLike {
 }
 
 export interface LinkedFileInfo {
-  handle: WritableFileHandleLike;
+  handle?: WritableFileHandleLike;
+  /** Absolute native OS path when opened/saved inside the Electron Windows/Desktop shell (e.g. D:\Projects\Banner.psd). */
+  nativePath?: string;
   fileName: string;
   format: ExportFormat;
   quality: number;
   includeLayers: boolean;
   includeAlpha: boolean;
+  lastSavedAt?: number;
+  sourceWasFlattenedPdf?: boolean;
 }
 
 export interface PickerTypeOption {

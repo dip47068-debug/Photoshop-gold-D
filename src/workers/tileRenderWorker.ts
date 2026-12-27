@@ -5,7 +5,7 @@
  */
 
 export interface WorkerSerializableShape {
-  kind: 'rect' | 'rounded' | 'ellipse' | 'polygon' | 'line' | 'star' | 'custom';
+  kind: 'rect' | 'rounded' | 'ellipse' | 'polygon' | 'line' | 'arrow' | 'star' | 'custom';
   width: number;
   height: number;
   fillColor: string;
@@ -16,6 +16,10 @@ export interface WorkerSerializableShape {
   sides?: number;
   fillEnabled?: boolean;
   strokeEnabled?: boolean;
+  customShapePath?: string;
+  customShapeFillRule?: 'nonzero' | 'evenodd';
+  points?: Array<{ x: number; y: number; inX: number; inY: number; outX: number; outY: number }>;
+  closed?: boolean;
 }
 
 export interface WorkerSerializableFill {
@@ -124,9 +128,47 @@ function mapBlendOp(mode: string): GlobalCompositeOperation {
 }
 
 function drawShape(ctx: OffscreenCanvasRenderingContext2D, s: WorkerSerializableShape) {
+  if (s.kind === 'custom' && (!s.points || s.points.length === 0) && s.customShapePath && typeof Path2D !== 'undefined') {
+    const sx = Math.max(0.01, Math.abs(s.width) / 100);
+    const sy = Math.max(0.01, Math.abs(s.height) / 100);
+    const tx = s.width < 0 ? s.width : 0;
+    const ty = s.height < 0 ? s.height : 0;
+    const fillRule: CanvasFillRule = s.customShapeFillRule ?? 'evenodd';
+    ctx.save();
+    ctx.translate(tx, ty);
+    ctx.scale(sx, sy);
+    const p = new Path2D(s.customShapePath);
+    if (s.fillEnabled !== false) {
+      ctx.fillStyle = s.fillColor;
+      ctx.fill(p, fillRule);
+    }
+    if (s.strokeEnabled !== false && s.strokeWidth > 0) {
+      ctx.strokeStyle = s.strokeColor;
+      ctx.lineWidth = s.strokeWidth / Math.max(0.01, Math.sqrt(sx * sy));
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.stroke(p);
+    }
+    ctx.restore();
+    return;
+  }
+
   ctx.beginPath();
-  if (s.kind === 'ellipse') {
-    ctx.ellipse(s.width / 2, s.height / 2, Math.max(1, s.width / 2), Math.max(1, s.height / 2), 0, 0, Math.PI * 2);
+  if (s.points && s.points.length > 0) {
+    ctx.moveTo(s.points[0].x, s.points[0].y);
+    for (let i = 1; i < s.points.length; i++) {
+      const prev = s.points[i - 1];
+      const curr = s.points[i];
+      ctx.bezierCurveTo(prev.outX, prev.outY, curr.inX, curr.inY, curr.x, curr.y);
+    }
+    if (s.closed && s.points.length > 2) {
+      const last = s.points[s.points.length - 1];
+      const first = s.points[0];
+      ctx.bezierCurveTo(last.outX, last.outY, first.inX, first.inY, first.x, first.y);
+      ctx.closePath();
+    }
+  } else if (s.kind === 'ellipse') {
+    ctx.ellipse(s.width / 2, s.height / 2, Math.max(1, Math.abs(s.width) / 2), Math.max(1, Math.abs(s.height) / 2), 0, 0, Math.PI * 2);
   } else if (s.kind === 'rounded') {
     const r = Math.min(s.cornerRadius ?? 12, s.width / 2, s.height / 2);
     ctx.roundRect(0, 0, s.width, s.height, r);
@@ -134,8 +176,8 @@ function drawShape(ctx: OffscreenCanvasRenderingContext2D, s: WorkerSerializable
     const sides = Math.max(3, s.sides ?? 5);
     const cx = s.width / 2;
     const cy = s.height / 2;
-    const rx = Math.max(1, s.width / 2);
-    const ry = Math.max(1, s.height / 2);
+    const rx = Math.max(1, Math.abs(s.width) / 2);
+    const ry = Math.max(1, Math.abs(s.height) / 2);
     const pts = s.kind === 'star' ? sides * 2 : sides;
     for (let i = 0; i < pts; i++) {
       const a = (i * Math.PI * 2) / pts - Math.PI / 2;
@@ -147,13 +189,22 @@ function drawShape(ctx: OffscreenCanvasRenderingContext2D, s: WorkerSerializable
     }
     ctx.closePath();
   } else if (s.kind === 'line') {
-    ctx.moveTo(0, s.height / 2);
-    ctx.lineTo(s.width, s.height / 2);
+    ctx.moveTo(0, 0);
+    ctx.lineTo(s.width, s.height);
+  } else if (s.kind === 'arrow') {
+    const headLen = Math.min(40, Math.hypot(s.width, s.height) * 0.3);
+    const angle = Math.atan2(s.height, s.width);
+    ctx.moveTo(0, 0);
+    ctx.lineTo(s.width, s.height);
+    ctx.moveTo(s.width, s.height);
+    ctx.lineTo(s.width - headLen * Math.cos(angle - Math.PI / 6), s.height - headLen * Math.sin(angle - Math.PI / 6));
+    ctx.moveTo(s.width, s.height);
+    ctx.lineTo(s.width - headLen * Math.cos(angle + Math.PI / 6), s.height - headLen * Math.sin(angle + Math.PI / 6));
   } else {
     ctx.rect(0, 0, s.width, s.height);
   }
 
-  if (s.fillEnabled !== false && s.kind !== 'line') {
+  if (s.fillEnabled !== false && s.kind !== 'line' && s.kind !== 'arrow') {
     if (s.fillGradient?.enabled) {
       const ang = ((s.fillGradient.angle ?? 90) * Math.PI) / 180;
       const g = ctx.createLinearGradient(

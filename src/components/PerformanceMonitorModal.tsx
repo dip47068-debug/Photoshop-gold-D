@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Activity, AlertTriangle, Cloud, Cpu, HardDrive, Layers, ListChecks, RefreshCw, Trash2, X, Zap } from 'lucide-react';
 import type { DocumentState } from '../engine/types';
 import {
+  antiFreezeWatchdog,
   estimateGpuMemoryBytes,
   formatBytesCompact,
   perfMetrics,
@@ -445,6 +446,17 @@ export const PerformanceMonitorModal: React.FC<PerformanceMonitorModalProps> = (
                   L{cacheSnap.activeLevel} · {cacheSnap.hitRatePct}% hit · {snap.oomGuardCount} guards
                 </span>
               </div>
+              {(() => {
+                const wd = antiFreezeWatchdog.getStats();
+                return (
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-[#9ca3af]">Anti-Freeze Watchdog</span>
+                    <span className={`font-mono ${wd.status === 'smooth' ? 'text-emerald-300' : wd.status === 'adapting' ? 'text-amber-300' : 'text-rose-300'}`}>
+                      {wd.status} · {wd.longTaskCount} tasks · {wd.stallCount} stalls · {wd.autoCleanups} trims
+                    </span>
+                  </div>
+                );
+              })()}
             </div>
           </div>
 

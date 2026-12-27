@@ -1,5 +1,6 @@
 import type { DocumentState, Layer } from './types';
 import { renderDocumentRegionToCanvas } from './compositor';
+import { getCustomShapeById } from './customShapes';
 import { getPyramidLevelScale, pyramidTileCache, type PyramidTileCoord } from './largeFormatEngine';
 import { perfMetrics } from './performanceEngine';
 import type {
@@ -54,7 +55,6 @@ class TileWorkerPool {
       if (l.mask || (l.vectorMask && l.vectorMask.length >= 3)) return false;
       if (l.fill?.kind === 'pattern') return false;
       if (l.text?.pathId || (l.text?.warp && l.text.warp !== 'none')) return false;
-      if (l.type === 'shape' && l.shape && (l.shape.kind === 'arrow' || l.shape.kind === 'custom')) return false;
       if (l.styles && Object.values(l.styles).some((v) => v && typeof v === 'object' && 'enabled' in v && v.enabled)) {
         return false;
       }
@@ -149,14 +149,13 @@ class TileWorkerPool {
           },
         });
       } else if (l.type === 'shape' && l.shape) {
-        const mappedKind: 'rect' | 'rounded' | 'ellipse' | 'polygon' | 'line' | 'star' | 'custom' =
+        const mappedKind: 'rect' | 'rounded' | 'ellipse' | 'polygon' | 'line' | 'arrow' | 'star' | 'custom' =
           l.shape.kind === 'rectangle'
             ? 'rect'
             : l.shape.kind === 'rounded-rect'
               ? 'rounded'
-              : l.shape.kind === 'arrow'
-                ? 'custom'
-                : l.shape.kind;
+              : l.shape.kind;
+        const preset = l.shape.kind === 'custom' ? getCustomShapeById(l.shape.customShapeId) : null;
         out.push({
           id: l.id,
           type: 'shape',
@@ -176,6 +175,17 @@ class TileWorkerPool {
             sides: l.shape.sides,
             fillEnabled: l.shape.fillOpacity > 0,
             strokeEnabled: l.shape.strokeWidth > 0,
+            customShapePath: l.shape.customShapePath ?? preset?.svgPath,
+            customShapeFillRule: l.shape.customShapeFillRule ?? preset?.fillRule,
+            points: l.shape.points?.map((pt) => ({
+              x: pt.x,
+              y: pt.y,
+              inX: pt.inX,
+              inY: pt.inY,
+              outX: pt.outX,
+              outY: pt.outY,
+            })),
+            closed: l.shape.closed,
           },
         });
       } else if (l.type === 'text' && l.text) {

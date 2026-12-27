@@ -52,7 +52,9 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
     autosaveIntervalSec: 20,
     enableRecovery: true,
     defaultExportQuality: 92,
-    defaultSaveLocation: 'Downloads / Local Project',
+    defaultSaveLocation: 'device-picker',
+    confirmCloseUnsaved: true,
+    preserveFormatOnCtrlS: true,
   },
   guidesAndGrids: {
     showRulers: true,
@@ -335,7 +337,8 @@ export async function loadRecentProjects(): Promise<RecentProjectRecord[]> {
 }
 
 export interface StoredFileHandleMeta {
-  handle: unknown;
+  handle?: unknown;
+  nativePath?: string;
   fileName: string;
   format: string;
   quality: number;

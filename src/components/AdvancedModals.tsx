@@ -2096,6 +2096,22 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                   <span>Crash Recovery Enabled</span>
                   <input type="checkbox" checked={draft.fileHandling.enableRecovery} onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, enableRecovery: e.target.checked } })} />
                 </label>
+                <label className="flex items-center justify-between">
+                  <span>Warn Before Closing Unsaved Documents</span>
+                  <input
+                    type="checkbox"
+                    checked={draft.fileHandling.confirmCloseUnsaved !== false}
+                    onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, confirmCloseUnsaved: e.target.checked } })}
+                  />
+                </label>
+                <label className="flex items-center justify-between">
+                  <span>Preserve Original Format on Ctrl+S</span>
+                  <input
+                    type="checkbox"
+                    checked={draft.fileHandling.preserveFormatOnCtrlS !== false}
+                    onChange={(e) => setDraft({ ...draft, fileHandling: { ...draft.fileHandling, preserveFormatOnCtrlS: e.target.checked } })}
+                  />
+                </label>
                 <label className="flex items-center justify-between gap-3">
                   <span>Default Save Location</span>
                   <select

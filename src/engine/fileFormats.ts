@@ -18,6 +18,7 @@ import { hasActiveLayerStyles } from './layerStyles';
 import { backgroundTaskManager } from './taskManager';
 import { clearAllMemoryPools } from './memoryPool';
 import { clampDpi } from './units';
+import { buildVectorPathSvgD } from './bezierEngine';
 import { BROWSER_SINGLE_CANVAS_MAX_DIM, BROWSER_SINGLE_CANVAS_MAX_PIXELS, detectBrowserCanvasLimits } from './largeFormatEngine';
 
 export interface PsdImportReport {
@@ -129,16 +130,78 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-// Encode uncompressed RGBA TIFF (Little-Endian), optionally embedding lossless unmerged layers in Photoshop Tag 37724
-export function encodeTIFF(buf: PixelBuffer, embeddedLayersJson?: string): Uint8Array {
+function packBitsEncode(src: ArrayLike<number>): Uint8Array {
+  const out: number[] = [];
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    // Detect run of >= 3 identical bytes
+    let runLen = 1;
+    while (i + runLen < n && runLen < 128 && src[i + runLen] === src[i]) {
+      runLen++;
+    }
+    if (runLen >= 3) {
+      out.push((257 - runLen) & 0xff, src[i]);
+      i += runLen;
+      continue;
+    }
+    // Collect literal sequence up to 128 bytes until a run of >= 3 starts
+    const litStart = i;
+    while (i < n && i - litStart < 128) {
+      if (i + 2 < n && src[i] === src[i + 1] && src[i] === src[i + 2]) break;
+      i++;
+    }
+    const litLen = i - litStart;
+    if (litLen > 0) {
+      out.push(litLen - 1);
+      for (let k = litStart; k < litStart + litLen; k++) out.push(src[k]);
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function packBitsDecode(bytes: Uint8Array, offset: number, byteLength: number, maxOut?: number): Uint8Array {
+  const out: number[] = [];
+  const end = Math.min(bytes.length, offset + byteLength);
+  let i = offset;
+  while (i < end) {
+    if (maxOut !== undefined && out.length >= maxOut) break;
+    const raw = bytes[i++];
+    const n = raw > 127 ? raw - 256 : raw;
+    if (n >= 0) {
+      const count = n + 1;
+      for (let k = 0; k < count && i < end; k++) {
+        out.push(bytes[i++]);
+      }
+    } else if (n >= -127) {
+      if (i >= end) break;
+      const val = bytes[i++];
+      const count = 1 - n;
+      for (let k = 0; k < count; k++) {
+        out.push(val);
+      }
+    }
+    // n === -128 -> NOP per TIFF spec
+  }
+  return new Uint8Array(out);
+}
+
+// Encode uncompressed or PackBits RGBA TIFF (Little-Endian) with DPI resolution tags & optional unmerged Tag 37724
+export function encodeTIFF(
+  buf: PixelBuffer,
+  embeddedLayersJson?: string,
+  options: { dpi?: number; compression?: 'none' | 'packbits' } = {}
+): Uint8Array {
   const { width, height, data } = buf;
-  const pixelBytes = width * height * 4;
+  const safeDpi = Math.max(1, Math.round(clampDpi(options.dpi ?? 72)));
+  const usePackBits = options.compression === 'packbits';
+  const stripPayload = usePackBits ? packBitsEncode(data) : data;
   const tagPayload = embeddedLayersJson ? encodeUtf8Bytes(LAYERED_MAGIC + embeddedLayersJson) : null;
-  const ifdOffset = 8 + pixelBytes;
-  const numTags = tagPayload ? 11 : 10;
+  const ifdOffset = 8 + stripPayload.length;
+  const numTags = tagPayload ? 14 : 13;
   const ifdSize = 2 + numTags * 12 + 4;
   const extraOffset = ifdOffset + ifdSize;
-  const extraSize = 8; // 4 shorts for BitsPerSample
+  const extraSize = 24; // 8 bytes BitsPerSample [8,8,8,8] + 8 bytes XResolution + 8 bytes YResolution
   const payloadOffset = extraOffset + extraSize;
   const totalSize = payloadOffset + (tagPayload ? tagPayload.length : 0);
   const out = new Uint8Array(totalSize);
@@ -150,14 +213,20 @@ export function encodeTIFF(buf: PixelBuffer, embeddedLayersJson?: string): Uint8
   view.setUint16(2, 42, true);
   view.setUint32(4, ifdOffset, true);
 
-  // Pixel data
-  out.set(data, 8);
+  // Strip pixel payload
+  out.set(stripPayload, 8);
 
   // BitsPerSample [8,8,8,8]
   view.setUint16(extraOffset, 8, true);
   view.setUint16(extraOffset + 2, 8, true);
   view.setUint16(extraOffset + 4, 8, true);
   view.setUint16(extraOffset + 6, 8, true);
+  // XResolution Rational (safeDpi / 1)
+  view.setUint32(extraOffset + 8, safeDpi, true);
+  view.setUint32(extraOffset + 12, 1, true);
+  // YResolution Rational (safeDpi / 1)
+  view.setUint32(extraOffset + 16, safeDpi, true);
+  view.setUint32(extraOffset + 20, 1, true);
 
   if (tagPayload) {
     out.set(tagPayload, payloadOffset);
@@ -178,12 +247,15 @@ export function encodeTIFF(buf: PixelBuffer, embeddedLayersJson?: string): Uint8
   writeTag(256, 4, 1, width); // ImageWidth
   writeTag(257, 4, 1, height); // ImageLength
   writeTag(258, 3, 4, extraOffset); // BitsPerSample
-  writeTag(259, 3, 1, 1); // Compression = None
+  writeTag(259, 3, 1, usePackBits ? 32773 : 1); // Compression = PackBits | None
   writeTag(262, 3, 1, 2); // Photometric = RGB
   writeTag(273, 4, 1, 8); // StripOffsets
   writeTag(277, 3, 1, 4); // SamplesPerPixel
   writeTag(278, 4, 1, height); // RowsPerStrip
-  writeTag(279, 4, 1, pixelBytes); // StripByteCounts
+  writeTag(279, 4, 1, stripPayload.length); // StripByteCounts
+  writeTag(282, 5, 1, extraOffset + 8); // XResolution
+  writeTag(283, 5, 1, extraOffset + 16); // YResolution
+  writeTag(296, 3, 1, 2); // ResolutionUnit = inches
   writeTag(338, 3, 1, 2); // ExtraSamples = Unassociated alpha
   if (tagPayload) {
     // Standard Adobe Photoshop ImageSourceData tag (37724 / 0x935C) storing unmerged layer data
@@ -194,7 +266,7 @@ export function encodeTIFF(buf: PixelBuffer, embeddedLayersJson?: string): Uint8
   return out;
 }
 
-// Decode uncompressed RGB/RGBA TIFF (Little-Endian or Big-Endian)
+// Decode Grayscale/RGB/RGBA 8-bit & 16-bit TIFF (Uncompressed or PackBits, Little-Endian or Big-Endian)
 export function decodeTIFF(bytes: Uint8Array): PixelBuffer {
   const le = bytes[0] === 0x49 && bytes[1] === 0x49;
   const be = bytes[0] === 0x4d && bytes[1] === 0x4d;
@@ -205,7 +277,7 @@ export function decodeTIFF(bytes: Uint8Array): PixelBuffer {
   const ifdOffset = view.getUint32(4, le);
   const count = view.getUint16(ifdOffset, le);
 
-  let width = 0, height = 0, compression = 1, samplesPerPixel = 3;
+  let width = 0, height = 0, compression = 1, samplesPerPixel = 3, bitsPerSample = 8;
   let stripOffsets: number[] = [];
   let stripCounts: number[] = [];
 
@@ -217,13 +289,16 @@ export function decodeTIFF(bytes: Uint8Array): PixelBuffer {
     const valOffset = entry + 8;
     const readVal = (idx = 0) => {
       if (type === 3) {
-        return cnt === 1 ? view.getUint16(valOffset, le) : view.getUint16(view.getUint32(valOffset, le) + idx * 2, le);
+        return cnt <= 2
+          ? view.getUint16(valOffset + idx * 2, le)
+          : view.getUint16(view.getUint32(valOffset, le) + idx * 2, le);
       }
       return cnt === 1 ? view.getUint32(valOffset, le) : view.getUint32(view.getUint32(valOffset, le) + idx * 4, le);
     };
 
     if (tag === 256) width = readVal();
     else if (tag === 257) height = readVal();
+    else if (tag === 258) bitsPerSample = readVal(0) || 8;
     else if (tag === 259) compression = readVal();
     else if (tag === 277) samplesPerPixel = readVal();
     else if (tag === 273) {
@@ -233,23 +308,48 @@ export function decodeTIFF(bytes: Uint8Array): PixelBuffer {
     }
   }
 
-  if (compression !== 1) {
-    throw new Error(`Compressed TIFF (compression=${compression}) requires uncompressed RGB/RGBA TIFF.`);
+  if (compression !== 1 && compression !== 32773) {
+    throw new Error(`Compressed TIFF (compression=${compression}) is unsupported; use Uncompressed or PackBits TIFF.`);
   }
   if (!width || !height || stripOffsets.length === 0) {
     throw new Error('Malformed TIFF dimensions or strip offsets');
   }
 
   const out = new Uint8ClampedArray(width * height * 4);
+  const bytesPerChannel = bitsPerSample >= 16 ? 2 : 1;
+  const pixelStride = samplesPerPixel * bytesPerChannel;
   let dstIdx = 0;
+
   for (let s = 0; s < stripOffsets.length; s++) {
     const off = stripOffsets[s];
     const len = stripCounts[s] ?? (bytes.length - off);
-    for (let p = 0; p < len && dstIdx < out.length; p += samplesPerPixel) {
-      out[dstIdx] = bytes[off + p];
-      out[dstIdx + 1] = bytes[off + p + 1];
-      out[dstIdx + 2] = bytes[off + p + 2];
-      out[dstIdx + 3] = samplesPerPixel >= 4 ? bytes[off + p + 3] : 255;
+    const stripBytes =
+      compression === 32773
+        ? packBitsDecode(bytes, off, len, width * height * pixelStride)
+        : bytes.subarray(off, Math.min(bytes.length, off + len));
+
+    const readChan = (base: number, ch: number): number => {
+      const idx = base + ch * bytesPerChannel;
+      if (idx + bytesPerChannel > stripBytes.length) return 255;
+      if (bytesPerChannel === 2) {
+        return le ? stripBytes[idx + 1] : stripBytes[idx];
+      }
+      return stripBytes[idx];
+    };
+
+    for (let p = 0; p + pixelStride <= stripBytes.length && dstIdx < out.length; p += pixelStride) {
+      if (samplesPerPixel === 1) {
+        const g = readChan(p, 0);
+        out[dstIdx] = g;
+        out[dstIdx + 1] = g;
+        out[dstIdx + 2] = g;
+        out[dstIdx + 3] = 255;
+      } else {
+        out[dstIdx] = readChan(p, 0);
+        out[dstIdx + 1] = readChan(p, 1);
+        out[dstIdx + 2] = readChan(p, 2);
+        out[dstIdx + 3] = samplesPerPixel >= 4 ? readChan(p, 3) : 255;
+      }
       dstIdx += 4;
     }
   }
@@ -1235,9 +1335,7 @@ export function exportDocumentToSvg(doc: DocumentState): string {
 
   for (const vp of doc.paths) {
     if (!vp.points || vp.points.length < 2) continue;
-    const dAttr = vp.points
-      .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt.x} ${pt.y}`)
-      .join(' ') + (vp.closed ? ' Z' : '');
+    const dAttr = buildVectorPathSvgD(vp);
     elements.push(`<path id="${escapeXmlAttr(vp.id)}" d="${dAttr}" fill="none" stroke="none" data-name="${escapeXmlAttr(vp.name)}" />`);
   }
 
@@ -1341,6 +1439,54 @@ export function exportDocumentToPdfBlob(
             align: t.align === 'center' ? 'center' : t.align === 'right' ? 'right' : 'left',
           });
         });
+      } else if (
+        !options.separatePages &&
+        layer.type === 'shape' &&
+        layer.shape &&
+        (!layer.shape.points || layer.shape.points.length === 0) &&
+        ['rectangle', 'rounded-rect', 'ellipse', 'line'].includes(layer.shape.kind) &&
+        layer.transform.rotation === 0 &&
+        layer.transform.skewX === 0 &&
+        layer.transform.skewY === 0 &&
+        !layer.mask &&
+        (!layer.vectorMask || layer.vectorMask.length < 3) &&
+        !hasActiveLayerStyles(layer.styles)
+      ) {
+        const s = layer.shape;
+        const sx = Math.max(0.01, Math.abs(layer.transform.scaleX || 1));
+        const sy = Math.max(0.01, Math.abs(layer.transform.scaleY || 1));
+        const x = layer.transform.x * pdfScale;
+        const y = layer.transform.y * pdfScale;
+        const w = s.width * sx * pdfScale;
+        const h = s.height * sy * pdfScale;
+        const parseHex = (hex: string): [number, number, number] => {
+          const clean = (hex || '#000000').replace('#', '');
+          return [
+            parseInt(clean.slice(0, 2) || '00', 16) || 0,
+            parseInt(clean.slice(2, 4) || '00', 16) || 0,
+            parseInt(clean.slice(4, 6) || '00', 16) || 0,
+          ];
+        };
+        const [fr, fg, fb] = parseHex(s.fillColor);
+        const [sr, sg, sb] = parseHex(s.strokeColor);
+        const hasFill = s.kind !== 'line' && s.fillOpacity > 0 && layer.opacity > 0 && layer.fillOpacity > 0;
+        const hasStroke = s.strokeWidth > 0 && layer.opacity > 0;
+        pdf.setFillColor(fr, fg, fb);
+        pdf.setDrawColor(sr, sg, sb);
+        pdf.setLineWidth(Math.max(0.25, s.strokeWidth * pdfScale));
+        const drawStyle = hasFill && hasStroke ? 'FD' : hasFill ? 'F' : hasStroke ? 'S' : '';
+        if (s.kind === 'line') {
+          if (hasStroke) pdf.line(x, y, x + w, y + h);
+        } else if (drawStyle) {
+          if (s.kind === 'rectangle') {
+            pdf.rect(x, y, w, h, drawStyle);
+          } else if (s.kind === 'rounded-rect') {
+            const rad = Math.min(s.cornerRadius * Math.min(sx, sy) * pdfScale, Math.abs(w) / 2, Math.abs(h) / 2);
+            pdf.roundedRect(x, y, w, h, rad, rad, drawStyle);
+          } else if (s.kind === 'ellipse') {
+            pdf.ellipse(x + w / 2, y + h / 2, Math.abs(w) / 2, Math.abs(h) / 2, drawStyle);
+          }
+        }
       } else {
         const layerCanvas = document.createElement('canvas');
         layerCanvas.width = rasterW;
@@ -1510,7 +1656,11 @@ export async function exportDocumentAsBlob(
       }
       if (format === 'tiff') {
         const embeddedJson = includeLayers ? serializeDocumentInternal(doc, false) : undefined;
-        const tiff = encodeTIFF({ width: canvas.width, height: canvas.height, data: imgData.data }, embeddedJson);
+        const tiff = encodeTIFF(
+          { width: canvas.width, height: canvas.height, data: imgData.data },
+          embeddedJson,
+          { dpi: doc.dpi || 72 }
+        );
         task.complete('TIFF exported');
         return { blob: new Blob([new Uint8Array(tiff)], { type: 'image/tiff' }), extension: 'tiff', warnings };
       }

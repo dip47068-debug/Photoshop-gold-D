@@ -90,13 +90,31 @@ import { ensureFontLoaded } from '../engine/textWarp';
 import { getCustomShapeById } from '../engine/customShapes';
 import { getShapeBaseLabel, nextNumberedLayerName } from '../engine/layerNaming';
 import {
+  antiFreezeWatchdog,
   computeAdaptivePreviewScale,
   displaySyncMonitor,
+  getPerformanceModeSpec,
   getProfileBudget,
   perfMetrics,
   resolveEffectiveProfile,
   resolveEffectiveRamTier,
 } from '../engine/performanceEngine';
+import {
+  buildSvgPathD,
+  buildVectorPathSvgD,
+  classifyAnchorPoint,
+  cloneAnchorPoint,
+  constrainAngle45,
+  convertAnchorPoint,
+  deleteAnchorFromPath,
+  findClosestPointOnPath,
+  hitTestPathInteriorOrStroke,
+  insertAnchorOnPath,
+  moveAnchorHandle,
+  moveAnchorPoint,
+  recomputeCurvatureHandles,
+  translateVectorPath,
+} from '../engine/bezierEngine';
 import {
   ABSOLUTE_MIN_ZOOM,
   computeDynamicMinZoom,
@@ -144,104 +162,6 @@ const ContextLayerThumbnail: React.FC<{ layer: Layer; docWidth: number; docHeigh
   );
 };
 
-function buildSvgPathD(points: AnchorPoint[], closed: boolean): string {
-  if (points.length === 0) return '';
-  let d = `M ${points[0].x} ${points[0].y}`;
-  for (let i = 1; i < points.length; i++) {
-    const prev = points[i - 1];
-    const curr = points[i];
-    d += ` C ${prev.outX} ${prev.outY}, ${curr.inX} ${curr.inY}, ${curr.x} ${curr.y}`;
-  }
-  if (closed && points.length > 2) {
-    const last = points[points.length - 1];
-    const first = points[0];
-    d += ` C ${last.outX} ${last.outY}, ${first.inX} ${first.inY}, ${first.x} ${first.y} Z`;
-  }
-  return d;
-}
-
-function distPointToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq === 0) return Math.hypot(px - x1, py - y1);
-  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
-  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
-}
-
-function evalCubic(p0: number, p1: number, p2: number, p3: number, t: number): number {
-  const mt = 1 - t;
-  return mt * mt * mt * p0 + 3 * mt * mt * t * p1 + 3 * mt * t * t * p2 + t * t * t * p3;
-}
-
-function distPointToCubic(px: number, py: number, a: AnchorPoint, b: AnchorPoint, steps = 16): number {
-  let minD = Infinity;
-  let lx = a.x;
-  let ly = a.y;
-  for (let i = 1; i <= steps; i++) {
-    const t = i / steps;
-    const x = evalCubic(a.x, a.outX, b.inX, b.x, t);
-    const y = evalCubic(a.y, a.outY, b.inY, b.y, t);
-    const d = distPointToSegment(px, py, lx, ly, x, y);
-    if (d < minD) minD = d;
-    lx = x;
-    ly = y;
-  }
-  return minD;
-}
-
-function hitTestPathInteriorOrStroke(
-  px: number,
-  py: number,
-  points: AnchorPoint[],
-  closed: boolean,
-  threshold: number
-): boolean {
-  if (points.length === 0) return false;
-  if (points.length === 1) return Math.hypot(px - points[0].x, py - points[0].y) <= threshold;
-  const segCount = closed && points.length > 2 ? points.length : points.length - 1;
-  for (let i = 0; i < segCount; i++) {
-    const a = points[i];
-    const b = points[(i + 1) % points.length];
-    if (distPointToCubic(px, py, a, b) <= threshold) return true;
-  }
-  if (closed && points.length >= 3) {
-    // Ray-cast flattened polygon approximation
-    const poly: Array<{ x: number; y: number }> = [];
-    for (let i = 0; i < points.length; i++) {
-      const a = points[i];
-      const b = points[(i + 1) % points.length];
-      for (let s = 0; s < 10; s++) {
-        const t = s / 10;
-        poly.push({
-          x: evalCubic(a.x, a.outX, b.inX, b.x, t),
-          y: evalCubic(a.y, a.outY, b.inY, b.y, t),
-        });
-      }
-    }
-    let inside = false;
-    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-      const xi = poly[i].x, yi = poly[i].y;
-      const xj = poly[j].x, yj = poly[j].y;
-      const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi;
-      if (intersect) inside = !inside;
-    }
-    if (inside) return true;
-  }
-  return false;
-}
-
-function snapAnglePoint(x0: number, y0: number, x1: number, y1: number): { x: number; y: number } {
-  const dx = x1 - x0;
-  const dy = y1 - y0;
-  const len = Math.hypot(dx, dy);
-  if (len < 1) return { x: x1, y: y1 };
-  const angle = Math.atan2(dy, dx);
-  const step = Math.PI / 4; // 45-degree increments
-  const snapped = Math.round(angle / step) * step;
-  return { x: x0 + Math.cos(snapped) * len, y: y0 + Math.sin(snapped) * len };
-}
-
 export interface CanvasNudgeHandle {
   nudge: (dx: number, dy: number) => boolean;
   flush: () => void;
@@ -274,6 +194,7 @@ interface CanvasWorkspaceProps {
   textCommitSignal?: { action: 'commit' | 'cancel'; seq: number };
   onEditingTextChange?: (editing: boolean) => void;
   infoPanelOpen?: boolean;
+  livePreviewActive?: boolean;
   nudgeRef?: React.MutableRefObject<CanvasNudgeHandle | null>;
 }
 
@@ -362,6 +283,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
   textCommitSignal,
   onEditingTextChange,
   infoPanelOpen = false,
+  livePreviewActive = false,
   nudgeRef,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -372,12 +294,26 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
   const tileOverlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const tileRenderRafRef = useRef<number | null>(null);
   const tileLayerVersionRef = useRef<number>(1);
+  const lastStructuralDepsRef = useRef<{
+    docId: string;
+    width: number;
+    height: number;
+    colorMode: DocumentState['colorMode'];
+    softProofing: boolean;
+    layers: Layer[];
+    textPathDeps: DocumentState['paths'] | null;
+    performanceMode: string | undefined;
+    previewQuality: string | undefined;
+    tileSize: number | string | undefined;
+  } | null>(null);
   const brushCursorGroupRef = useRef<SVGGElement>(null);
 
   const [isDragging, setIsDragging] = useState(false);
   const isDraggingRef = useRef(false);
   const [spacePressed, setSpacePressed] = useState(false);
+  const spacePressedRef = useRef(false);
   const [altPressed, setAltPressed] = useState(false);
+  const [ctrlPressed, setCtrlPressed] = useState(false);
   const [pointerInsideCanvas, setPointerInsideCanvas] = useState(false);
   const [wipePct, setWipePct] = useState(50);
   const [polyPoints, setPolyPoints] = useState<Array<{ x: number; y: number }>>([]);
@@ -385,6 +321,23 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
   const [cloneOrigin, setCloneOrigin] = useState<{ x: number; y: number } | null>(null);
   const [selectedSliceId, setSelectedSliceId] = useState<string | null>(null);
   const [selectedAnchor, setSelectedAnchor] = useState<{ pathId: string; idx: number } | null>(null);
+
+  // Zero-React-re-render 60fps DOM refs for Pen & Vector Path editing + rubber-band preview
+  const activePathDraftRef = useRef<{
+    pathId: string;
+    points: AnchorPoint[];
+    closed: boolean;
+    subpaths?: DocumentState['paths'][number]['subpaths'];
+    lastPointer?: { x: number; y: number };
+  } | null>(null);
+  const activePathStrokeRef = useRef<SVGPathElement>(null);
+  const penRubberBandRef = useRef<SVGPathElement>(null);
+  const liveHandleGroupRef = useRef<SVGGElement>(null);
+  const liveInLineRef = useRef<SVGLineElement>(null);
+  const liveOutLineRef = useRef<SVGLineElement>(null);
+  const liveInDotRef = useRef<SVGCircleElement>(null);
+  const liveOutDotRef = useRef<SVGCircleElement>(null);
+  const liveAnchorRectRef = useRef<SVGRectElement>(null);
 
   // Zero-React-re-render DOM overlay refs for draw-rect / shape / marquee / gradient dragging
   const dragPreviewRectRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
@@ -1178,6 +1131,12 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     const budget = getProfileBudget(resolveEffectiveProfile(preferences), preferences);
     pyramidTileCache.setBudgetMb(budget.tileCacheBudgetMb);
     const useGpuColorMode = preferences.performance.gpuAcceleration !== false;
+    const perfSpec = getPerformanceModeSpec(preferences.performance.performanceMode);
+    const useFastPreview = Boolean(
+      livePreviewActive ||
+      isDraggingRef.current ||
+      (perfSpec.useFastLivePreview && preferences.performance.previewQuality !== 'high')
+    );
     tileTelemetry.configure(
       renderDoc.width,
       renderDoc.height,
@@ -1188,8 +1147,10 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       imageSmoothingQuality: smoothingQuality,
       useGpuColorMode,
       previewScale,
+      fastPreview: useFastPreview,
     });
     const renderElapsed = performance.now() - tRender0;
+    antiFreezeWatchdog.recordRenderDuration(renderElapsed);
     tileTelemetry.recordFullBlit(renderDoc.width, renderDoc.height, renderElapsed);
     perfMetrics.recordRender(
       renderElapsed,
@@ -1197,9 +1158,36 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       canvas.height,
       canvas.width / Math.max(1, renderDoc.width)
     );
-    tileLayerVersionRef.current++;
-    pyramidTileCache.invalidateDocument(renderDoc.id);
-    tileDiskCache.invalidateDocument(renderDoc.id);
+    const prevDeps = lastStructuralDepsRef.current;
+    const structuralChanged =
+      !prevDeps ||
+      prevDeps.docId !== renderDoc.id ||
+      prevDeps.width !== renderDoc.width ||
+      prevDeps.height !== renderDoc.height ||
+      prevDeps.colorMode !== renderDoc.colorMode ||
+      prevDeps.softProofing !== renderDoc.softProofing ||
+      prevDeps.layers !== currentDoc.layers ||
+      prevDeps.textPathDeps !== textPathDeps ||
+      prevDeps.performanceMode !== preferences.performance.performanceMode ||
+      prevDeps.previewQuality !== preferences.performance.previewQuality ||
+      prevDeps.tileSize !== preferences.performance.tileSize;
+    lastStructuralDepsRef.current = {
+      docId: renderDoc.id,
+      width: renderDoc.width,
+      height: renderDoc.height,
+      colorMode: renderDoc.colorMode,
+      softProofing: renderDoc.softProofing,
+      layers: currentDoc.layers,
+      textPathDeps,
+      performanceMode: preferences.performance.performanceMode,
+      previewQuality: preferences.performance.previewQuality,
+      tileSize: preferences.performance.tileSize,
+    };
+    if (structuralChanged) {
+      tileLayerVersionRef.current++;
+      pyramidTileCache.invalidateDocument(renderDoc.id);
+      tileDiskCache.invalidateDocument(renderDoc.id);
+    }
     compositeGenRef.current++;
     onCompositeReadyRef.current?.(canvas);
 
@@ -1215,6 +1203,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         imageSmoothingEnabled: smoothingEnabled,
         imageSmoothingQuality: smoothingQuality,
         previewScale,
+        fastPreview: useFastPreview,
       });
     }
 
@@ -1224,6 +1213,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         imageSmoothingEnabled: smoothingEnabled,
         imageSmoothingQuality: smoothingQuality,
         previewScale,
+        fastPreview: useFastPreview,
       });
     }
   }, [
@@ -1235,6 +1225,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     textPathDeps,
     beforeAfter,
     splitView,
+    livePreviewActive,
     inlineTextEdit?.layerId,
     preferences.performance.previewQuality,
     preferences.performance.performanceMode,
@@ -1271,9 +1262,9 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       doc.largeFormatConfig?.tiledRenderingEnabled !== false;
     const previewScale = computeAdaptivePreviewScale(doc.width, doc.height, preferences);
     const needsSharpTiles =
-      isLargeFormat &&
+      (isLargeFormat || previewScale < 1) &&
       bgTilesEnabled &&
-      doc.zoom > previewScale * 1.15;
+      doc.zoom > previewScale * 1.05;
 
     if (!needsSharpTiles) {
       pyramidTileCache.setViewportMeta(
@@ -1543,31 +1534,51 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     ctx.putImageData(img, x0, y0);
   }, [doc.selection, doc.width, doc.height, rectSelectionBounds]);
 
-  // Spacebar Hand pan, Alt modifier tracking + Enter to apply Crop
+  // Spacebar Hand pan / anchor reposition, Alt/Ctrl tracking, Pen & Crop shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.altKey) setAltPressed(true);
+      if (e.ctrlKey || e.metaKey) setCtrlPressed(true);
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
       if (e.code === 'Space') {
         e.preventDefault();
-        setSpacePressed(true);
+        spacePressedRef.current = true;
+        if (dragModeRef.current?.kind !== 'pen-handle') {
+          setSpacePressed(true);
+        }
+      } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && ['pen', 'curvature-pen', 'freeform-pen', 'add-anchor', 'delete-anchor', 'convert-point', 'path-select', 'direct-select'].includes(activeTool)) {
+        const curActivePath = docRef.current.paths.find((p) => p.id === docRef.current.activePathId);
+        if (curActivePath && curActivePath.points.length >= 2) {
+          e.preventDefault();
+          onContextAction('path:make-selection');
+        }
+      } else if (e.key === 'Enter' && ['pen', 'curvature-pen', 'freeform-pen'].includes(activeTool)) {
+        const curActivePath = docRef.current.paths.find((p) => p.id === docRef.current.activePathId);
+        if (curActivePath && curActivePath.points.length >= 1) {
+          e.preventDefault();
+          setSelectedAnchor(null);
+          if (penRubberBandRef.current) penRubberBandRef.current.setAttribute('d', '');
+          onUpdateDocumentRef.current((d) => ({ ...d, activePathId: null }));
+        }
+      } else if (e.key === 'Escape' && ['pen', 'curvature-pen', 'freeform-pen', 'add-anchor', 'delete-anchor', 'convert-point', 'path-select', 'direct-select'].includes(activeTool)) {
+        setSelectedAnchor(null);
+        if (penRubberBandRef.current) penRubberBandRef.current.setAttribute('d', '');
       } else if (e.key === 'Enter' && cropPending && (activeTool === 'crop' || activeTool === 'perspective-crop')) {
         e.preventDefault();
         onApplyCrop?.();
       } else if (e.key === 'Escape' && cropPending) {
         onSetCropPending(null);
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && activeTool === 'direct-select' && selectedAnchor) {
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && (activeTool === 'direct-select' || activeTool === 'pen') && selectedAnchor) {
         const target = docRef.current.paths.find((p) => p.id === selectedAnchor.pathId);
         if (target && target.points.length > 1 && selectedAnchor.idx < target.points.length) {
           e.preventDefault();
           const { pathId, idx } = selectedAnchor;
           setSelectedAnchor(null);
+          const updated = deleteAnchorFromPath(target, idx, true);
           onUpdateDocumentRef.current(
             (d) => ({
               ...d,
-              paths: d.paths.map((p) =>
-                p.id === pathId ? { ...p, points: p.points.filter((_, i) => i !== idx) } : p
-              ),
+              paths: d.paths.map((p) => (p.id === pathId ? updated : p)),
             }),
             'Delete Anchor Point'
           );
@@ -1575,12 +1586,18 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space') setSpacePressed(false);
+      if (e.code === 'Space') {
+        spacePressedRef.current = false;
+        setSpacePressed(false);
+      }
       if (!e.altKey) setAltPressed(false);
+      if (!e.ctrlKey && !e.metaKey) setCtrlPressed(false);
     };
     const onBlur = () => {
+      spacePressedRef.current = false;
       setSpacePressed(false);
       setAltPressed(false);
+      setCtrlPressed(false);
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -1590,7 +1607,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [activeTool, cropPending, onApplyCrop, onSetCropPending, selectedAnchor]);
+  }, [activeTool, cropPending, onApplyCrop, onContextAction, onSetCropPending, selectedAnchor]);
 
   // Native non-passive wheel listener:
   // - Alt/Ctrl/Cmd + Mouse Scroll zooms smoothly at pointer
@@ -2832,11 +2849,15 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       return;
     }
 
-    // Pen & Vector Path Tools (split accurately per Photoshop tool behavior)
+    // Pen & Vector Path Tools (Adobe Photoshop behavior with bezierEngine + 60fps DOM draft drag)
     if (['pen', 'curvature-pen', 'add-anchor', 'delete-anchor', 'convert-point', 'path-select', 'direct-select'].includes(activeTool)) {
       const activePath = doc.paths.find((p) => p.id === doc.activePathId);
+      const effectivePathTool: ToolId =
+        (activeTool === 'pen' || activeTool === 'curvature-pen') && (e.ctrlKey || e.metaKey)
+          ? 'direct-select'
+          : activeTool;
 
-      if (activeTool === 'path-select') {
+      if (effectivePathTool === 'path-select') {
         const threshold = Math.max(8, 12 / Math.max(0.1, doc.zoom));
         // Hit-test all vector paths (topmost first)
         for (let i = doc.paths.length - 1; i >= 0; i--) {
@@ -2846,11 +2867,19 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             if (doc.activePathId !== candidate.id) {
               onUpdateDocument((d) => ({ ...d, activePathId: candidate.id }));
             }
+            const clonedPts = candidate.points.map(cloneAnchorPoint);
+            activePathDraftRef.current = {
+              pathId: candidate.id,
+              points: clonedPts,
+              closed: candidate.closed,
+              subpaths: candidate.subpaths?.map((sp) => ({ closed: sp.closed, points: sp.points.map(cloneAnchorPoint) })),
+            };
             dragModeRef.current = {
               kind: 'path-move',
               pathId: candidate.id,
-              initPoints: candidate.points.map((p) => ({ ...p })),
+              initPoints: clonedPts.map(cloneAnchorPoint),
             };
+            isDraggingRef.current = true;
             setIsDragging(true);
             return;
           }
@@ -2876,7 +2905,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         return;
       }
 
-      if (activeTool === 'direct-select') {
+      if (effectivePathTool === 'direct-select') {
         const handleThresh = Math.max(6, 12 / Math.max(0.1, doc.zoom));
         const anchorThresh = Math.max(8, 14 / Math.max(0.1, doc.zoom));
         const segThresh = Math.max(6, 10 / Math.max(0.1, doc.zoom));
@@ -2893,13 +2922,16 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
               if (ap.inX !== ap.x || ap.inY !== ap.y) {
                 if (Math.hypot(ap.inX - pt.x, ap.inY - pt.y) <= handleThresh) {
                   setSelectedAnchor({ pathId: p.id, idx: i });
+                  const clonedPts = p.points.map(cloneAnchorPoint);
+                  activePathDraftRef.current = { pathId: p.id, points: clonedPts, closed: p.closed, subpaths: p.subpaths };
                   dragModeRef.current = {
                     kind: 'anchor-handle',
                     pathId: p.id,
                     idx: i,
                     which: 'in',
-                    initPoints: p.points.map((pt0) => ({ ...pt0 })),
+                    initPoints: clonedPts.map(cloneAnchorPoint),
                   };
+                  isDraggingRef.current = true;
                   setIsDragging(true);
                   return;
                 }
@@ -2907,13 +2939,16 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
               if (ap.outX !== ap.x || ap.outY !== ap.y) {
                 if (Math.hypot(ap.outX - pt.x, ap.outY - pt.y) <= handleThresh) {
                   setSelectedAnchor({ pathId: p.id, idx: i });
+                  const clonedPts = p.points.map(cloneAnchorPoint);
+                  activePathDraftRef.current = { pathId: p.id, points: clonedPts, closed: p.closed, subpaths: p.subpaths };
                   dragModeRef.current = {
                     kind: 'anchor-handle',
                     pathId: p.id,
                     idx: i,
                     which: 'out',
-                    initPoints: p.points.map((pt0) => ({ ...pt0 })),
+                    initPoints: clonedPts.map(cloneAnchorPoint),
                   };
+                  isDraggingRef.current = true;
                   setIsDragging(true);
                   return;
                 }
@@ -2936,46 +2971,48 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
               onUpdateDocument((d) => ({ ...d, activePathId: p.id }));
             }
             setSelectedAnchor({ pathId: p.id, idx: closestIdx });
+            const clonedPts = p.points.map(cloneAnchorPoint);
+            activePathDraftRef.current = { pathId: p.id, points: clonedPts, closed: p.closed, subpaths: p.subpaths };
             dragModeRef.current = {
               kind: 'anchor-move',
               pathId: p.id,
               idx: closestIdx,
-              initPoints: p.points.map((pt0) => ({ ...pt0 })),
+              initPoints: clonedPts.map(cloneAnchorPoint),
             };
+            isDraggingRef.current = true;
             setIsDragging(true);
             return;
           }
 
-          // 3. Check curve segments (drags both endpoints of clicked segment)
-          const segCount = p.closed && p.points.length > 2 ? p.points.length : p.points.length - 1;
-          for (let i = 0; i < segCount; i++) {
-            const idxA = i;
-            const idxB = (i + 1) % p.points.length;
-            if (distPointToCubic(pt.x, pt.y, p.points[idxA], p.points[idxB]) <= segThresh) {
-              if (doc.activePathId !== p.id) {
-                onUpdateDocument((d) => ({ ...d, activePathId: p.id }));
-              }
-              setSelectedAnchor(null);
-              dragModeRef.current = {
-                kind: 'segment-move',
-                pathId: p.id,
-                idxA,
-                idxB,
-                initPoints: p.points.map((pt0) => ({ ...pt0 })),
-              };
-              setIsDragging(true);
-              return;
+          // 3. Check curve segments using exact cubic projection (drags both endpoints of clicked segment)
+          const segHit = findClosestPointOnPath(pt.x, pt.y, p, 24);
+          if (segHit && segHit.distance <= segThresh) {
+            if (doc.activePathId !== p.id) {
+              onUpdateDocument((d) => ({ ...d, activePathId: p.id }));
             }
+            setSelectedAnchor(null);
+            const clonedPts = p.points.map(cloneAnchorPoint);
+            activePathDraftRef.current = { pathId: p.id, points: clonedPts, closed: p.closed, subpaths: p.subpaths };
+            dragModeRef.current = {
+              kind: 'segment-move',
+              pathId: p.id,
+              idxA: segHit.segmentIndex,
+              idxB: segHit.nextIndex,
+              initPoints: clonedPts.map(cloneAnchorPoint),
+            };
+            isDraggingRef.current = true;
+            setIsDragging(true);
+            return;
           }
         }
         setSelectedAnchor(null);
         return;
       }
 
-      if (activeTool === 'delete-anchor') {
+      if (effectivePathTool === 'delete-anchor') {
         if (activePath && activePath.points.length > 1) {
           let closestIdx = -1;
-          let minDist = 24;
+          let minDist = Math.max(10, 18 / Math.max(0.1, doc.zoom));
           activePath.points.forEach((ap, i) => {
             const d = Math.hypot(ap.x - pt.x, ap.y - pt.y);
             if (d < minDist) {
@@ -2984,12 +3021,12 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             }
           });
           if (closestIdx >= 0) {
+            const updated = deleteAnchorFromPath(activePath, closestIdx, true);
+            setSelectedAnchor(null);
             onUpdateDocument(
               (d) => ({
                 ...d,
-                paths: d.paths.map((p) =>
-                  p.id === activePath.id ? { ...p, points: p.points.filter((_, i) => i !== closestIdx) } : p
-                ),
+                paths: d.paths.map((p) => (p.id === activePath.id ? updated : p)),
               }),
               'Delete Anchor Point'
             );
@@ -2998,40 +3035,52 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
         return;
       }
 
-      if (activeTool === 'add-anchor') {
+      if (effectivePathTool === 'add-anchor') {
         if (activePath && activePath.points.length >= 2) {
-          let bestIdx = activePath.points.length - 1;
-          let bestDist = Infinity;
-          for (let i = 0; i < activePath.points.length - 1; i++) {
-            const a = activePath.points[i];
-            const b = activePath.points[i + 1];
-            const segD = distPointToSegment(pt.x, pt.y, a.x, a.y, b.x, b.y);
-            if (segD < bestDist) {
-              bestDist = segD;
-              bestIdx = i;
-            }
-          }
-          const inserted: AnchorPoint = { x: pt.x, y: pt.y, inX: pt.x, inY: pt.y, outX: pt.x, outY: pt.y };
-          onUpdateDocument(
-            (d) => ({
-              ...d,
-              paths: d.paths.map((p) => {
-                if (p.id !== activePath.id) return p;
-                const nextPts = [...p.points];
-                nextPts.splice(bestIdx + 1, 0, inserted);
-                return { ...p, points: nextPts };
+          const maxDist = Math.max(12, 24 / Math.max(0.1, doc.zoom));
+          const res = insertAnchorOnPath(activePath, pt.x, pt.y, maxDist);
+          if (res) {
+            setSelectedAnchor({ pathId: activePath.id, idx: res.insertedIndex });
+            onUpdateDocument(
+              (d) => ({
+                ...d,
+                paths: d.paths.map((p) => (p.id === activePath.id ? res.path : p)),
               }),
-            }),
-            'Insert Path Anchor'
-          );
+              'Insert Path Anchor'
+            );
+          }
         }
         return;
       }
 
-      if (activeTool === 'convert-point') {
+      if (effectivePathTool === 'convert-point') {
         if (activePath && activePath.points.length > 0) {
+          const hThresh = Math.max(8, 14 / Math.max(0.1, doc.zoom));
+          // Check handles first — dragging a handle with Convert Point breaks its tangent independently
+          for (let i = 0; i < activePath.points.length; i++) {
+            const ap = activePath.points[i];
+            if ((ap.inX !== ap.x || ap.inY !== ap.y) && Math.hypot(ap.inX - pt.x, ap.inY - pt.y) <= hThresh) {
+              const broken = convertAnchorPoint(activePath, i, 'break');
+              setSelectedAnchor({ pathId: activePath.id, idx: i });
+              activePathDraftRef.current = { pathId: activePath.id, points: broken.points.map(cloneAnchorPoint), closed: broken.closed };
+              dragModeRef.current = { kind: 'anchor-handle', pathId: activePath.id, idx: i, which: 'in', initPoints: broken.points.map(cloneAnchorPoint) };
+              isDraggingRef.current = true;
+              setIsDragging(true);
+              return;
+            }
+            if ((ap.outX !== ap.x || ap.outY !== ap.y) && Math.hypot(ap.outX - pt.x, ap.outY - pt.y) <= hThresh) {
+              const broken = convertAnchorPoint(activePath, i, 'break');
+              setSelectedAnchor({ pathId: activePath.id, idx: i });
+              activePathDraftRef.current = { pathId: activePath.id, points: broken.points.map(cloneAnchorPoint), closed: broken.closed };
+              dragModeRef.current = { kind: 'anchor-handle', pathId: activePath.id, idx: i, which: 'out', initPoints: broken.points.map(cloneAnchorPoint) };
+              isDraggingRef.current = true;
+              setIsDragging(true);
+              return;
+            }
+          }
+
           let closestIdx = -1;
-          let minDist = 24;
+          let minDist = Math.max(10, 18 / Math.max(0.1, doc.zoom));
           activePath.points.forEach((ap, i) => {
             const d = Math.hypot(ap.x - pt.x, ap.y - pt.y);
             if (d < minDist) {
@@ -3040,79 +3089,190 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             }
           });
           if (closestIdx >= 0) {
+            const converted = convertAnchorPoint(activePath, closestIdx, 'corner');
+            setSelectedAnchor({ pathId: activePath.id, idx: closestIdx });
             onUpdateDocument(
               (d) => ({
                 ...d,
-                paths: d.paths.map((p) => {
-                  if (p.id !== activePath.id) return p;
-                  const nextPts = p.points.map((ap, i) => {
-                    if (i !== closestIdx) return ap;
-                    const hasHandles = Math.hypot(ap.outX - ap.x, ap.outY - ap.y) > 2;
-                    return hasHandles
-                      ? { ...ap, inX: ap.x, inY: ap.y, outX: ap.x, outY: ap.y }
-                      : { ...ap, inX: ap.x - 32, inY: ap.y, outX: ap.x + 32, outY: ap.y };
-                  });
-                  return { ...p, points: nextPts };
-                }),
+                paths: d.paths.map((p) => (p.id === activePath.id ? converted : p)),
               }),
               'Convert Point'
             );
+            activePathDraftRef.current = {
+              pathId: activePath.id,
+              points: converted.points.map(cloneAnchorPoint),
+              closed: converted.closed,
+              lastPointer: pt,
+            };
             dragModeRef.current = { kind: 'pen-handle', pathId: activePath.id, pointIdx: closestIdx };
+            isDraggingRef.current = true;
             setIsDragging(true);
           }
         }
         return;
       }
 
-      // Pen or Curvature Pen: close path if clicking near first anchor
-      if (activePath && !activePath.closed && activePath.points.length >= 3) {
-        const first = activePath.points[0];
-        if (Math.hypot(first.x - pt.x, first.y - pt.y) < 14 / Math.max(ABSOLUTE_MIN_ZOOM, doc.zoom)) {
+      // Pen Alt+Click on existing anchor: convert corner <-> smooth (or break cusp handle)
+      if (effectivePathTool === 'pen' && e.altKey && activePath && activePath.points.length > 0) {
+        const hitThresh = Math.max(8, 14 / Math.max(0.1, doc.zoom));
+        let hitIdx = -1;
+        let minDist = hitThresh;
+        activePath.points.forEach((ap, i) => {
+          const d = Math.hypot(ap.x - pt.x, ap.y - pt.y);
+          if (d < minDist) {
+            minDist = d;
+            hitIdx = i;
+          }
+        });
+        if (hitIdx >= 0) {
+          const converted =
+            hitIdx === activePath.points.length - 1 && !activePath.closed
+              ? {
+                  ...activePath,
+                  points: activePath.points.map((ap, i) =>
+                    i === hitIdx
+                      ? { ...cloneAnchorPoint(ap), outX: ap.x, outY: ap.y, handlesBroken: true, pointType: 'broken' as const }
+                      : cloneAnchorPoint(ap)
+                  ),
+                }
+              : convertAnchorPoint(activePath, hitIdx, 'alt-click');
+          setSelectedAnchor({ pathId: activePath.id, idx: hitIdx });
           onUpdateDocument(
             (d) => ({
               ...d,
-              paths: d.paths.map((p) => (p.id === activePath.id ? { ...p, closed: true } : p)),
+              paths: d.paths.map((p) => (p.id === activePath.id ? converted : p)),
             }),
-            'Close Vector Path'
+            'Convert Anchor Point'
           );
           return;
         }
       }
 
+      // Pen or Curvature Pen: close path if clicking near first anchor
+      if (activePath && !activePath.closed && activePath.points.length >= 3) {
+        const first = activePath.points[0];
+        if (Math.hypot(first.x - pt.x, first.y - pt.y) < 14 / Math.max(ABSOLUTE_MIN_ZOOM, doc.zoom)) {
+          const nextPts =
+            effectivePathTool === 'curvature-pen'
+              ? recomputeCurvatureHandles(activePath.points, true)
+              : activePath.points.map(cloneAnchorPoint);
+          if (penRubberBandRef.current) penRubberBandRef.current.setAttribute('d', '');
+          onUpdateDocument(
+            (d) => ({
+              ...d,
+              paths: d.paths.map((p) => (p.id === activePath.id ? { ...p, points: nextPts, closed: true } : p)),
+            }),
+            'Close Vector Path'
+          );
+          if (effectivePathTool === 'pen') {
+            activePathDraftRef.current = { pathId: activePath.id, points: nextPts, closed: true, lastPointer: pt };
+            dragModeRef.current = { kind: 'pen-handle', pathId: activePath.id, pointIdx: 0 };
+            isDraggingRef.current = true;
+            setIsDragging(true);
+          }
+          return;
+        }
+      }
+
+      // Curvature Pen: click existing anchor or segment to adjust/insert smoothly
+      if (effectivePathTool === 'curvature-pen' && activePath && activePath.points.length >= 1) {
+        const anchorThresh = Math.max(8, 14 / Math.max(0.1, doc.zoom));
+        let hitIdx = -1;
+        let minDist = anchorThresh;
+        activePath.points.forEach((ap, i) => {
+          const d = Math.hypot(ap.x - pt.x, ap.y - pt.y);
+          if (d < minDist) {
+            minDist = d;
+            hitIdx = i;
+          }
+        });
+        if (hitIdx >= 0) {
+          if (e.altKey || e.detail >= 2) {
+            const toggled = convertAnchorPoint(activePath, hitIdx, 'toggle');
+            const updatedPts = recomputeCurvatureHandles(toggled.points, toggled.closed);
+            onUpdateDocument(
+              (d) => ({ ...d, paths: d.paths.map((p) => (p.id === activePath.id ? { ...toggled, points: updatedPts } : p)) }),
+              'Toggle Curvature Anchor'
+            );
+            return;
+          }
+          setSelectedAnchor({ pathId: activePath.id, idx: hitIdx });
+          const clonedPts = activePath.points.map(cloneAnchorPoint);
+          activePathDraftRef.current = { pathId: activePath.id, points: clonedPts, closed: activePath.closed, lastPointer: pt };
+          dragModeRef.current = { kind: 'anchor-move', pathId: activePath.id, idx: hitIdx, initPoints: clonedPts.map(cloneAnchorPoint) };
+          isDraggingRef.current = true;
+          setIsDragging(true);
+          return;
+        }
+        const segThresh = Math.max(7, 12 / Math.max(0.1, doc.zoom));
+        const segHit = insertAnchorOnPath(activePath, pt.x, pt.y, segThresh);
+        if (segHit) {
+          const smoothPts = recomputeCurvatureHandles(segHit.path.points, segHit.path.closed);
+          setSelectedAnchor({ pathId: activePath.id, idx: segHit.insertedIndex });
+          onUpdateDocument(
+            (d) => ({ ...d, paths: d.paths.map((p) => (p.id === activePath.id ? { ...segHit.path, points: smoothPts } : p)) }),
+            'Insert Curvature Point'
+          );
+          activePathDraftRef.current = { pathId: activePath.id, points: smoothPts.map(cloneAnchorPoint), closed: activePath.closed };
+          dragModeRef.current = { kind: 'anchor-move', pathId: activePath.id, idx: segHit.insertedIndex, initPoints: smoothPts.map(cloneAnchorPoint) };
+          isDraggingRef.current = true;
+          setIsDragging(true);
+          return;
+        }
+      }
+
+      // Constrain straight point placement to 45° from previous anchor when Shift is held
+      let placePt = pt;
+      if (effectivePathTool === 'pen' && e.shiftKey && activePath && !activePath.closed && activePath.points.length >= 1) {
+        const prevAnchor = activePath.points[activePath.points.length - 1];
+        placePt = constrainAngle45(prevAnchor.x, prevAnchor.y, pt.x, pt.y);
+      }
+
       const newPt: AnchorPoint = {
-        x: pt.x,
-        y: pt.y,
-        inX: pt.x - (activeTool === 'curvature-pen' ? 28 : 0),
-        inY: pt.y,
-        outX: pt.x + (activeTool === 'curvature-pen' ? 28 : 0),
-        outY: pt.y,
+        x: placePt.x,
+        y: placePt.y,
+        inX: placePt.x,
+        inY: placePt.y,
+        outX: placePt.x,
+        outY: placePt.y,
+        pointType: effectivePathTool === 'curvature-pen' ? 'smooth' : 'corner',
+        handlesBroken: false,
       };
 
       if (!activePath || activePath.closed) {
         const pathId = `path_${Date.now()}`;
+        const initialPts = effectivePathTool === 'curvature-pen' ? recomputeCurvatureHandles([newPt], false) : [newPt];
+        setSelectedAnchor({ pathId, idx: 0 });
         onUpdateDocument(
           (d) => ({
             ...d,
-            paths: [...d.paths, { id: pathId, name: `Path ${d.paths.length + 1}`, points: [newPt], closed: false }],
+            paths: [...d.paths, { id: pathId, name: `Path ${d.paths.length + 1}`, points: initialPts, closed: false }],
             activePathId: pathId,
           }),
           'Start Vector Path'
         );
-        if (activeTool === 'pen') {
+        if (effectivePathTool === 'pen') {
+          activePathDraftRef.current = { pathId, points: initialPts.map(cloneAnchorPoint), closed: false, lastPointer: placePt };
           dragModeRef.current = { kind: 'pen-handle', pathId, pointIdx: 0 };
+          isDraggingRef.current = true;
           setIsDragging(true);
         }
       } else {
         const nextIndex = activePath.points.length;
+        const rawPts = [...activePath.points.map(cloneAnchorPoint), newPt];
+        const nextPts = effectivePathTool === 'curvature-pen' ? recomputeCurvatureHandles(rawPts, false) : rawPts;
+        setSelectedAnchor({ pathId: activePath.id, idx: nextIndex });
         onUpdateDocument(
           (d) => ({
             ...d,
-            paths: d.paths.map((p) => (p.id === activePath.id ? { ...p, points: [...p.points, newPt] } : p)),
+            paths: d.paths.map((p) => (p.id === activePath.id ? { ...p, points: nextPts } : p)),
           }),
           'Add Path Anchor'
         );
-        if (activeTool === 'pen') {
+        if (effectivePathTool === 'pen') {
+          activePathDraftRef.current = { pathId: activePath.id, points: nextPts.map(cloneAnchorPoint), closed: false, lastPointer: placePt };
           dragModeRef.current = { kind: 'pen-handle', pathId: activePath.id, pointIdx: nextIndex };
+          isDraggingRef.current = true;
           setIsDragging(true);
         }
       }
@@ -3675,6 +3835,27 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       onCursorMove(Math.round(pt.x), Math.round(pt.y), undefined);
     }
 
+    if (penRubberBandRef.current) {
+      const curActivePath = docRef.current.paths.find((p) => p.id === docRef.current.activePathId);
+      if (
+        !draggingNow &&
+        activeTool === 'pen' &&
+        curActivePath &&
+        !curActivePath.closed &&
+        curActivePath.points.length > 0 &&
+        !(e.ctrlKey || e.metaKey)
+      ) {
+        const last = curActivePath.points[curActivePath.points.length - 1];
+        const previewPt = e.shiftKey ? constrainAngle45(last.x, last.y, pt.x, pt.y) : pt;
+        penRubberBandRef.current.setAttribute(
+          'd',
+          `M ${last.x} ${last.y} C ${last.outX} ${last.outY}, ${previewPt.x} ${previewPt.y}, ${previewPt.x} ${previewPt.y}`
+        );
+      } else {
+        penRubberBandRef.current.setAttribute('d', '');
+      }
+    }
+
     if (needPolyHover) {
       pendingHoverPtRef.current = pt;
       if (hoverRafRef.current === null) {
@@ -3779,147 +3960,160 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       return;
     }
 
-    if (mode.kind === 'pen-handle') {
-      const px = pt.x;
-      const py = pt.y;
-      scheduleDragFlush(() => {
-        onUpdateDocument((d) => ({
-          ...d,
-          paths: d.paths.map((p) => {
-            if (p.id !== mode.pathId) return p;
-            const nextPts = p.points.map((ap, i) => {
-              if (i !== mode.pointIdx) return ap;
-              const dx = px - ap.x;
-              const dy = py - ap.y;
-              return { ...ap, outX: ap.x + dx, outY: ap.y + dy, inX: ap.x - dx, inY: ap.y - dy };
-            });
-            return { ...p, points: nextPts };
-          }),
-        }));
-      });
-      return;
-    }
+    if (
+      mode.kind === 'pen-handle' ||
+      mode.kind === 'path-move' ||
+      mode.kind === 'anchor-move' ||
+      mode.kind === 'anchor-handle' ||
+      mode.kind === 'segment-move'
+    ) {
+      const syncActivePathDom = (draftPoints: AnchorPoint[], closed: boolean, highlightIdx: number | null) => {
+        if (activePathStrokeRef.current) {
+          activePathStrokeRef.current.setAttribute('d', buildSvgPathD(draftPoints, closed));
+        }
+        if (liveHandleGroupRef.current) {
+          if (highlightIdx !== null && highlightIdx >= 0 && highlightIdx < draftPoints.length) {
+            const ap = draftPoints[highlightIdx];
+            const z = Math.max(0.05, docRef.current.zoom);
+            const r = 3.2 / z;
+            liveHandleGroupRef.current.setAttribute('opacity', '1');
+            if (liveInLineRef.current) {
+              liveInLineRef.current.setAttribute('x1', String(ap.x));
+              liveInLineRef.current.setAttribute('y1', String(ap.y));
+              liveInLineRef.current.setAttribute('x2', String(ap.inX));
+              liveInLineRef.current.setAttribute('y2', String(ap.inY));
+            }
+            if (liveOutLineRef.current) {
+              liveOutLineRef.current.setAttribute('x1', String(ap.x));
+              liveOutLineRef.current.setAttribute('y1', String(ap.y));
+              liveOutLineRef.current.setAttribute('x2', String(ap.outX));
+              liveOutLineRef.current.setAttribute('y2', String(ap.outY));
+            }
+            if (liveInDotRef.current) {
+              liveInDotRef.current.setAttribute('cx', String(ap.inX));
+              liveInDotRef.current.setAttribute('cy', String(ap.inY));
+              liveInDotRef.current.setAttribute('r', String(r));
+            }
+            if (liveOutDotRef.current) {
+              liveOutDotRef.current.setAttribute('cx', String(ap.outX));
+              liveOutDotRef.current.setAttribute('cy', String(ap.outY));
+              liveOutDotRef.current.setAttribute('r', String(r));
+            }
+            if (liveAnchorRectRef.current) {
+              const s = 7.6 / z;
+              liveAnchorRectRef.current.setAttribute('x', String(ap.x - s / 2));
+              liveAnchorRectRef.current.setAttribute('y', String(ap.y - s / 2));
+              liveAnchorRectRef.current.setAttribute('width', String(s));
+              liveAnchorRectRef.current.setAttribute('height', String(s));
+            }
+          } else {
+            liveHandleGroupRef.current.setAttribute('opacity', '0');
+          }
+        }
+      };
 
-    if (mode.kind === 'path-move') {
-      const dx = pt.x - startPtRef.current.x;
-      const dy = pt.y - startPtRef.current.y;
-      scheduleDragFlush(() => {
-        onUpdateDocument((d) => ({
-          ...d,
-          paths: d.paths.map((p) =>
-            p.id === mode.pathId
-              ? {
-                  ...p,
-                  points: mode.initPoints.map((ap) => ({
-                    x: ap.x + dx,
-                    y: ap.y + dy,
-                    inX: ap.inX + dx,
-                    inY: ap.inY + dy,
-                    outX: ap.outX + dx,
-                    outY: ap.outY + dy,
-                  })),
-                }
-              : p
-          ),
-        }));
-      });
-      return;
-    }
+      const draft = activePathDraftRef.current;
+      if (!draft || draft.pathId !== mode.pathId) return;
 
-    if (mode.kind === 'anchor-move') {
-      const dx = pt.x - startPtRef.current.x;
-      const dy = pt.y - startPtRef.current.y;
-      scheduleDragFlush(() => {
-        onUpdateDocument((d) => ({
-          ...d,
-          paths: d.paths.map((p) =>
-            p.id === mode.pathId
-              ? {
-                  ...p,
-                  points: mode.initPoints.map((ap, i) =>
-                    i === mode.idx
-                      ? {
-                          x: ap.x + dx,
-                          y: ap.y + dy,
-                          inX: ap.inX + dx,
-                          inY: ap.inY + dy,
-                          outX: ap.outX + dx,
-                          outY: ap.outY + dy,
-                        }
-                      : ap
-                  ),
-                }
-              : p
-          ),
-        }));
-      });
-      return;
-    }
+      if (mode.kind === 'pen-handle') {
+        if (spacePressedRef.current && draft.lastPointer) {
+          const stepDx = pt.x - draft.lastPointer.x;
+          const stepDy = pt.y - draft.lastPointer.y;
+          draft.lastPointer = pt;
+          const moved = moveAnchorPoint({ id: draft.pathId, name: '', points: draft.points, closed: draft.closed }, mode.pointIdx, stepDx, stepDy);
+          draft.points = moved.points;
+        } else {
+          draft.lastPointer = pt;
+          const updated = moveAnchorHandle(
+            { id: draft.pathId, name: '', points: draft.points, closed: draft.closed },
+            mode.pointIdx,
+            'out',
+            pt.x,
+            pt.y,
+            { breakHandles: e.altKey, constrain45: e.shiftKey, mirrorLength: !e.altKey }
+          );
+          draft.points = updated.points;
+        }
+        scheduleDragFlush(() => {
+          const cur = activePathDraftRef.current;
+          if (cur) syncActivePathDom(cur.points, cur.closed, mode.pointIdx);
+        });
+        return;
+      }
 
-    if (mode.kind === 'anchor-handle') {
-      const px = pt.x;
-      const py = pt.y;
-      const breakTangent = e.altKey;
-      scheduleDragFlush(() => {
-        onUpdateDocument((d) => ({
-          ...d,
-          paths: d.paths.map((p) => {
-            if (p.id !== mode.pathId) return p;
-            return {
-              ...p,
-              points: mode.initPoints.map((ap, i) => {
-                if (i !== mode.idx) return ap;
-                const vx = px - ap.x;
-                const vy = py - ap.y;
-                if (mode.which === 'in') {
-                  if (breakTangent) return { ...ap, inX: px, inY: py };
-                  const outLen = Math.hypot(ap.outX - ap.x, ap.outY - ap.y);
-                  const inLen = Math.max(1e-4, Math.hypot(vx, vy));
-                  const scale = outLen > 0.5 ? outLen / inLen : 1;
-                  return { ...ap, inX: px, inY: py, outX: ap.x - vx * scale, outY: ap.y - vy * scale };
-                } else {
-                  if (breakTangent) return { ...ap, outX: px, outY: py };
-                  const inLen = Math.hypot(ap.inX - ap.x, ap.inY - ap.y);
-                  const outLen = Math.max(1e-4, Math.hypot(vx, vy));
-                  const scale = inLen > 0.5 ? inLen / outLen : 1;
-                  return { ...ap, outX: px, outY: py, inX: ap.x - vx * scale, inY: ap.y - vy * scale };
-                }
-              }),
-            };
-          }),
-        }));
-      });
-      return;
-    }
+      if (mode.kind === 'path-move') {
+        const dx = pt.x - startPtRef.current.x;
+        const dy = pt.y - startPtRef.current.y;
+        const translated = translateVectorPath(
+          { id: draft.pathId, name: '', points: mode.initPoints, closed: draft.closed, subpaths: draft.subpaths },
+          dx,
+          dy
+        );
+        draft.points = translated.points;
+        draft.subpaths = translated.subpaths;
+        scheduleDragFlush(() => {
+          const cur = activePathDraftRef.current;
+          if (cur) syncActivePathDom(cur.points, cur.closed, null);
+        });
+        return;
+      }
 
-    if (mode.kind === 'segment-move') {
-      const dx = pt.x - startPtRef.current.x;
-      const dy = pt.y - startPtRef.current.y;
-      scheduleDragFlush(() => {
-        onUpdateDocument((d) => ({
-          ...d,
-          paths: d.paths.map((p) =>
-            p.id === mode.pathId
-              ? {
-                  ...p,
-                  points: mode.initPoints.map((ap, i) =>
-                    i === mode.idxA || i === mode.idxB
-                      ? {
-                          x: ap.x + dx,
-                          y: ap.y + dy,
-                          inX: ap.inX + dx,
-                          inY: ap.inY + dy,
-                          outX: ap.outX + dx,
-                          outY: ap.outY + dy,
-                        }
-                      : ap
-                  ),
-                }
-              : p
-          ),
-        }));
-      });
-      return;
+      if (mode.kind === 'anchor-move') {
+        const dx = pt.x - startPtRef.current.x;
+        const dy = pt.y - startPtRef.current.y;
+        const moved = moveAnchorPoint(
+          { id: draft.pathId, name: '', points: mode.initPoints, closed: draft.closed },
+          mode.idx,
+          dx,
+          dy
+        );
+        draft.points = activeTool === 'curvature-pen' ? recomputeCurvatureHandles(moved.points, draft.closed) : moved.points;
+        scheduleDragFlush(() => {
+          const cur = activePathDraftRef.current;
+          if (cur) syncActivePathDom(cur.points, cur.closed, mode.idx);
+        });
+        return;
+      }
+
+      if (mode.kind === 'anchor-handle') {
+        const updated = moveAnchorHandle(
+          { id: draft.pathId, name: '', points: mode.initPoints, closed: draft.closed },
+          mode.idx,
+          mode.which,
+          pt.x,
+          pt.y,
+          { breakHandles: e.altKey, constrain45: e.shiftKey }
+        );
+        draft.points = updated.points;
+        scheduleDragFlush(() => {
+          const cur = activePathDraftRef.current;
+          if (cur) syncActivePathDom(cur.points, cur.closed, mode.idx);
+        });
+        return;
+      }
+
+      if (mode.kind === 'segment-move') {
+        const dx = pt.x - startPtRef.current.x;
+        const dy = pt.y - startPtRef.current.y;
+        draft.points = mode.initPoints.map((ap, i) =>
+          i === mode.idxA || i === mode.idxB
+            ? {
+                ...ap,
+                x: ap.x + dx,
+                y: ap.y + dy,
+                inX: ap.inX + dx,
+                inY: ap.inY + dy,
+                outX: ap.outX + dx,
+                outY: ap.outY + dy,
+              }
+            : cloneAnchorPoint(ap)
+        );
+        scheduleDragFlush(() => {
+          const cur = activePathDraftRef.current;
+          if (cur) syncActivePathDom(cur.points, cur.closed, mode.idxA);
+        });
+        return;
+      }
     }
 
     if (mode.kind === 'shape-move') {
@@ -4226,7 +4420,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
 
     if (mode.kind === 'gradient') {
       const snapped = e.shiftKey && startPtRef.current
-        ? snapAnglePoint(startPtRef.current.x, startPtRef.current.y, pt.x, pt.y)
+        ? constrainAngle45(startPtRef.current.x, startPtRef.current.y, pt.x, pt.y)
         : pt;
       if (gradientLineRef.current) {
         gradientLineRef.current.x1 = snapped.x;
@@ -4576,7 +4770,31 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
       mode.kind === 'anchor-handle' ||
       mode.kind === 'segment-move'
     ) {
-      onUpdateDocument((d) => ({ ...d }), 'Edit Vector Path');
+      const draft = activePathDraftRef.current;
+      activePathDraftRef.current = null;
+      if (liveHandleGroupRef.current) {
+        liveHandleGroupRef.current.setAttribute('opacity', '0');
+      }
+      if (draft && draft.pathId === mode.pathId) {
+        onUpdateDocument(
+          (d) => ({
+            ...d,
+            paths: d.paths.map((p) =>
+              p.id === draft.pathId
+                ? {
+                    ...p,
+                    points: draft.points.map(cloneAnchorPoint),
+                    closed: draft.closed,
+                    ...(draft.subpaths !== undefined ? { subpaths: draft.subpaths } : {}),
+                  }
+                : p
+            ),
+          }),
+          'Edit Vector Path'
+        );
+      } else {
+        onUpdateDocument((d) => ({ ...d }), 'Edit Vector Path');
+      }
       return;
     }
 
@@ -5044,6 +5262,9 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
     if (activeTool === 'paint-bucket') return PS_CURSORS.bucket;
     if (activeTool === 'magic-wand' || activeTool === 'quick-select' || activeTool === 'magic-eraser') return PS_CURSORS.wand;
     if (['pen', 'freeform-pen', 'curvature-pen', 'add-anchor', 'delete-anchor', 'convert-point'].includes(activeTool)) {
+      if ((activeTool === 'pen' || activeTool === 'curvature-pen') && ctrlPressed) {
+        return 'default';
+      }
       return PS_CURSORS.pen;
     }
     if (isBrushLikeTool && preferences.tools.cursorStyle === 'crosshair') {
@@ -5773,7 +5994,7 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
                 .map((p) => (
                   <path
                     key={p.id}
-                    d={buildSvgPathD(p.points, p.closed)}
+                    d={buildVectorPathSvgD(p)}
                     fill="none"
                     stroke="rgba(148,163,184,0.55)"
                     strokeWidth={1.2 / doc.zoom}
@@ -5783,13 +6004,25 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
             {activePath && activePath.points.length > 0 && (
               <g>
                 <path
-                  d={buildSvgPathD(activePath.points, activePath.closed)}
+                  ref={activePathStrokeRef}
+                  d={buildVectorPathSvgD(activePath)}
                   fill="none"
                   stroke="#38bdf8"
                   strokeWidth={1.6 / doc.zoom}
                 />
+                <path
+                  ref={penRubberBandRef}
+                  d=""
+                  fill="none"
+                  stroke="rgba(56,189,248,0.65)"
+                  strokeWidth={1.2 / doc.zoom}
+                  strokeDasharray={`${4 / doc.zoom} ${3 / doc.zoom}`}
+                />
                 {activePath.points.map((p, idx) => {
                   const isSelected = selectedAnchor?.pathId === activePath.id && selectedAnchor.idx === idx;
+                  const ptType = classifyAnchorPoint(p);
+                  const sz = 7.2 / doc.zoom;
+                  const half = sz / 2;
                   return (
                     <g key={idx}>
                       {(p.inX !== p.x || p.inY !== p.y) && (
@@ -5818,18 +6051,47 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
                           />
                         </>
                       )}
-                      <rect
-                        x={p.x - 3.6 / doc.zoom}
-                        y={p.y - 3.6 / doc.zoom}
-                        width={7.2 / doc.zoom}
-                        height={7.2 / doc.zoom}
-                        fill={isSelected ? '#2563eb' : idx === 0 && !activePath.closed ? '#38bdf8' : '#ffffff'}
-                        stroke={isSelected ? '#ffffff' : '#2563eb'}
-                        strokeWidth={1.2 / doc.zoom}
-                      />
+                      {ptType === 'smooth' ? (
+                        <circle
+                          cx={p.x}
+                          cy={p.y}
+                          r={3.8 / doc.zoom}
+                          fill={isSelected ? '#2563eb' : idx === 0 && !activePath.closed ? '#38bdf8' : '#ffffff'}
+                          stroke={isSelected ? '#ffffff' : '#2563eb'}
+                          strokeWidth={1.2 / doc.zoom}
+                        />
+                      ) : ptType === 'broken' ? (
+                        <rect
+                          x={p.x - half}
+                          y={p.y - half}
+                          width={sz}
+                          height={sz}
+                          transform={`rotate(45 ${p.x} ${p.y})`}
+                          fill={isSelected ? '#2563eb' : '#f59e0b'}
+                          stroke={isSelected ? '#ffffff' : '#1d4ed8'}
+                          strokeWidth={1.2 / doc.zoom}
+                        />
+                      ) : (
+                        <rect
+                          x={p.x - half}
+                          y={p.y - half}
+                          width={sz}
+                          height={sz}
+                          fill={isSelected ? '#2563eb' : idx === 0 && !activePath.closed ? '#38bdf8' : '#ffffff'}
+                          stroke={isSelected ? '#ffffff' : '#2563eb'}
+                          strokeWidth={1.2 / doc.zoom}
+                        />
+                      )}
                     </g>
                   );
                 })}
+                <g ref={liveHandleGroupRef} opacity={0} pointerEvents="none">
+                  <line ref={liveInLineRef} x1={0} y1={0} x2={0} y2={0} stroke="#38bdf8" strokeWidth={1.1 / doc.zoom} />
+                  <line ref={liveOutLineRef} x1={0} y1={0} x2={0} y2={0} stroke="#38bdf8" strokeWidth={1.1 / doc.zoom} />
+                  <circle ref={liveInDotRef} cx={0} cy={0} r={3 / doc.zoom} fill="#38bdf8" stroke="#ffffff" strokeWidth={0.9 / doc.zoom} />
+                  <circle ref={liveOutDotRef} cx={0} cy={0} r={3 / doc.zoom} fill="#38bdf8" stroke="#ffffff" strokeWidth={0.9 / doc.zoom} />
+                  <rect ref={liveAnchorRectRef} x={0} y={0} width={7 / doc.zoom} height={7 / doc.zoom} fill="#2563eb" stroke="#ffffff" strokeWidth={1.1 / doc.zoom} />
+                </g>
               </g>
             )}
 
@@ -6169,7 +6431,13 @@ const CanvasWorkspaceInner: React.FC<CanvasWorkspaceProps> = ({
                 <div className="px-3 py-0.5 text-[10px] uppercase tracking-wider text-[#9ca3af]">Path</div>
                 {[
                   { label: 'Create Vector Mask', cmd: 'path:create-vector-mask' },
+                  { label: 'Make Layer Mask', cmd: 'path:create-layer-mask' },
+                  { label: 'Create Shape Layer', cmd: 'path:create-shape-layer' },
                   { label: 'Delete Path', cmd: 'path:delete-path' },
+                  { label: 'Duplicate Path', cmd: 'path:duplicate-path' },
+                  { label: 'Reverse Path', cmd: 'path:reverse-path' },
+                  { label: 'Combine Paths', cmd: 'path:combine-paths' },
+                  { label: 'Separate Subpaths', cmd: 'path:separate-path' },
                   { label: 'Define Custom Shape...', cmd: 'path:define-custom-shape' },
                   { label: 'Make Selection...', cmd: 'path:make-selection' },
                   { label: 'Fill Path...', cmd: 'path:fill-path' },

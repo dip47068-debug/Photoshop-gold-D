@@ -336,6 +336,8 @@ export interface TextData {
 
 export type ShapeKind = 'rectangle' | 'rounded-rect' | 'ellipse' | 'polygon' | 'line' | 'star' | 'arrow' | 'custom';
 
+export type AnchorPointType = 'corner' | 'smooth' | 'broken';
+
 export interface AnchorPoint {
   x: number;
   y: number;
@@ -343,6 +345,15 @@ export interface AnchorPoint {
   inY: number;
   outX: number;
   outY: number;
+  /** Optional point classification for Photoshop-accurate rendering & editing. Backward compatible when omitted. */
+  pointType?: AnchorPointType;
+  /** True when incoming & outgoing direction handles were broken independently (e.g. ALT+Drag). */
+  handlesBroken?: boolean;
+}
+
+export interface VectorSubpath {
+  points: AnchorPoint[];
+  closed: boolean;
 }
 
 export interface VectorPath {
@@ -351,6 +362,8 @@ export interface VectorPath {
   points: AnchorPoint[];
   closed: boolean;
   isClippingPath?: boolean;
+  /** Optional additional path components created via Combine Paths. Primary component stays in `points`/`closed`. */
+  subpaths?: VectorSubpath[];
 }
 
 export interface ShapeData {
@@ -857,6 +870,8 @@ export interface AppPreferences {
     enableRecovery: boolean;
     defaultExportQuality: number;
     defaultSaveLocation: string;
+    confirmCloseUnsaved?: boolean;
+    preserveFormatOnCtrlS?: boolean;
   };
   guidesAndGrids: {
     showRulers: boolean;

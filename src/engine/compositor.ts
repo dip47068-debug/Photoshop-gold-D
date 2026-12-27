@@ -1320,7 +1320,7 @@ export function drawTextOnContext(
     outImg.data.set(warped.data);
     oCtx.putImageData(outImg, 0, 0);
 
-    if (warpedTextCanvasCache.size >= 32) {
+    if (warpedTextCanvasCache.size >= 48) {
       const oldestKey = warpedTextCanvasCache.keys().next().value;
       if (oldestKey !== undefined) warpedTextCanvasCache.delete(oldestKey);
     }
@@ -1948,6 +1948,7 @@ export function renderDocumentToCanvas(
     imageSmoothingEnabled?: boolean;
     useGpuColorMode?: boolean;
     previewScale?: number;
+    fastPreview?: boolean;
     outSingleLayerCache?: {
       canvas: HTMLCanvasElement;
       drawOffsetX: number;
@@ -1959,9 +1960,8 @@ export function renderDocumentToCanvas(
 ): void {
   const { width, height, layers } = doc;
   const isHugeDoc = width > 4096 || height > 4096;
-  const hasAdjustment = !isHugeDoc && layers.some((l) => l.visible && l.type === 'adjustment' && l.adjustment);
   const pScale =
-    !hasAdjustment && options.previewScale && options.previewScale > 0 && options.previewScale < 1
+    options.previewScale && options.previewScale > 0 && options.previewScale < 1
       ? options.previewScale
       : 1;
   const outW = Math.max(1, Math.min(8192, Math.round(width * pScale)));
@@ -2173,7 +2173,7 @@ export function renderDocumentToCanvas(
       const pathSig = layer.text?.pathId && doc.paths ? getObjectIdentityId(doc.paths) : 0;
       const vmSig = hasVectorMask ? `${getObjectIdentityId(layer.vectorMask)}:${layer.vectorMaskFeather ?? 0}:${Boolean(layer.vectorMaskInverted)}` : '0';
       const posSig = useTranslateCache ? `rel:${tightBox?.boxScale.toFixed(4) ?? 1}` : `${width}x${height}@${outW}x${outH}|${layer.transform.x},${layer.transform.y}`;
-      layerSig = `${posSig}|${layer.type}|pv:${pixVer}:${Boolean(layer.pixels)}|mv:${maskVer}:${layer.maskEnabled !== false}|vm:${vmSig}|cv:${clipVer}:${clipBase?.id ?? ''}|fo:${layer.fillOpacity}|t:${layer.transform.scaleX},${layer.transform.scaleY},${layer.transform.rotation},${layer.transform.skewX},${layer.transform.skewY},${layer.transform.flipH},${layer.transform.flipV}|st:${useFullStyles ? getObjectIdentityId(layer.styles) : 0}|tx:${getObjectIdentityId(layer.text)}:${pathSig}|sh:${getObjectIdentityId(layer.shape)}|fl:${getObjectIdentityId(layer.fill)}`;
+      layerSig = `${posSig}|${layer.type}|fp:${options.fastPreview ? 1 : 0}|pv:${pixVer}:${Boolean(layer.pixels)}|mv:${maskVer}:${layer.maskEnabled !== false}|vm:${vmSig}|cv:${clipVer}:${clipBase?.id ?? ''}|fo:${layer.fillOpacity}|t:${layer.transform.scaleX},${layer.transform.scaleY},${layer.transform.rotation},${layer.transform.skewX},${layer.transform.skewY},${layer.transform.flipH},${layer.transform.flipV}|st:${useFullStyles ? getObjectIdentityId(layer.styles) : 0}|tx:${getObjectIdentityId(layer.text)}:${pathSig}|sh:${getObjectIdentityId(layer.shape)}|fl:${getObjectIdentityId(layer.fill)}`;
     }
 
     let sourceToDraw: HTMLCanvasElement;
@@ -2279,6 +2279,7 @@ export function renderDocumentToCanvas(
             bufDocHeight: useTranslateCache ? docBoxH : height,
             docWidth: width,
             docHeight: height,
+            fastPreview: Boolean(options.fastPreview),
           }
         );
         lImg.data.set(styled.data);
@@ -2426,6 +2427,7 @@ export function renderDocumentRegionToCanvas(
     fillBackground?: string;
     imageSmoothingEnabled?: boolean;
     imageSmoothingQuality?: 'low' | 'medium' | 'high';
+    fastPreview?: boolean;
   } = {}
 ): void {
   const safeScale = Math.max(0.00001, Math.min(2, scale));
@@ -2527,7 +2529,7 @@ export function renderDocumentRegionToCanvas(
     if (canTransCache && tightBox) {
       const pixVer = layer.pixels ? bufferVersionCache.get(layer.pixels) ?? 0 : -1;
       const pathSig = layer.text?.pathId && doc.paths ? getObjectIdentityId(doc.paths) : 0;
-      const regSig = `rel:${tightBox.boxScale.toFixed(4)}|${layer.type}|pv:${pixVer}:${Boolean(layer.pixels)}|mv:-1:true|vm:0|cv:-1:|fo:${layer.fillOpacity}|t:${layer.transform.scaleX},${layer.transform.scaleY},${layer.transform.rotation},${layer.transform.skewX},${layer.transform.skewY},${layer.transform.flipH},${layer.transform.flipV}|st:${useFullStyles ? getObjectIdentityId(layer.styles) : 0}|tx:${getObjectIdentityId(layer.text)}:${pathSig}|sh:${getObjectIdentityId(layer.shape)}|fl:${getObjectIdentityId(layer.fill)}`;
+      const regSig = `rel:${tightBox.boxScale.toFixed(4)}|${layer.type}|fp:${options.fastPreview ? 1 : 0}|pv:${pixVer}:${Boolean(layer.pixels)}|mv:-1:true|vm:0|cv:-1:|fo:${layer.fillOpacity}|t:${layer.transform.scaleX},${layer.transform.scaleY},${layer.transform.rotation},${layer.transform.skewX},${layer.transform.skewY},${layer.transform.flipH},${layer.transform.flipV}|st:${useFullStyles ? getObjectIdentityId(layer.styles) : 0}|tx:${getObjectIdentityId(layer.text)}:${pathSig}|sh:${getObjectIdentityId(layer.shape)}|fl:${getObjectIdentityId(layer.fill)}`;
       let cachedStyled = styledLayerCanvasCache.get(layer.id);
       if ((!cachedStyled || cachedStyled.sig !== regSig) && (useFullStyles || layer.type === 'text' || layer.type === 'shape')) {
         const boxScale = tightBox.boxScale;
@@ -2560,6 +2562,7 @@ export function renderDocumentRegionToCanvas(
           const lImg = tCtx.getImageData(0, 0, bufW, bufH);
           const styled = applyLayerStylesToBuffer({ width: bufW, height: bufH, data: lImg.data }, layer.styles, {
             fillOpacity: layer.fillOpacity,
+            fastPreview: Boolean(options.fastPreview),
           });
           lImg.data.set(styled.data);
           tCtx.putImageData(lImg, 0, 0);

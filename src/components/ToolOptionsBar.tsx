@@ -17,6 +17,7 @@ import {
   getLayerTransformGeometry,
   solveLayerPositionForVisualCenter,
 } from '../engine/compositor';
+import { PathCommandId } from '../engine/bezierEngine';
 import {
   BlendMode,
   BrushScattering,
@@ -119,23 +120,7 @@ interface ToolOptionsBarProps {
   onChangeAlignReferenceMode?: (mode: 'auto' | 'selection' | 'canvas') => void;
   selectedLayerCount?: number;
   onOpenSelectAndMask?: () => void;
-  onPathCommand?: (
-    cmd:
-      | 'make-selection'
-      | 'fill-path'
-      | 'stroke-path'
-      | 'close-path'
-      | 'new-path'
-      | 'create-vector-mask'
-      | 'delete-path'
-      | 'define-custom-shape'
-      | 'clipping-path'
-      | 'free-transform-points'
-      | 'copy-path'
-      | 'copy-complete-stroke'
-      | 'paste-path'
-      | 'paste-complete-stroke'
-  ) => void;
+  onPathCommand?: (cmd: PathCommandId) => void;
   onResetView?: (mode: '100' | 'fit' | 'reset-rotation') => void;
   defaultTextStyle: TextData;
   onChangeTextStyle: (patch: Partial<TextData>, historyLabel?: string) => void;
@@ -2411,6 +2396,30 @@ const ToolOptionsBarInner: React.FC<ToolOptionsBarProps> = ({
               className="px-2 py-0.5 rounded bg-[#272a33] hover:bg-[#323640] disabled:opacity-40 border border-[#323640] text-[11px] whitespace-nowrap"
             >
               Close Path
+            </button>
+            <button
+              type="button"
+              onClick={() => onPathCommand('duplicate-path')}
+              disabled={!doc?.paths.some((p) => p.id === doc.activePathId && p.points.length >= 1)}
+              className="px-2 py-0.5 rounded bg-[#272a33] hover:bg-[#323640] disabled:opacity-40 border border-[#323640] text-[11px] whitespace-nowrap"
+            >
+              Duplicate
+            </button>
+            <button
+              type="button"
+              onClick={() => onPathCommand('reverse-path')}
+              disabled={!doc?.paths.some((p) => p.id === doc.activePathId && p.points.length >= 2)}
+              className="px-2 py-0.5 rounded bg-[#272a33] hover:bg-[#323640] disabled:opacity-40 border border-[#323640] text-[11px] whitespace-nowrap"
+            >
+              Reverse
+            </button>
+            <button
+              type="button"
+              onClick={() => onPathCommand('combine-paths')}
+              disabled={(doc?.paths.length ?? 0) < 2}
+              className="px-2 py-0.5 rounded bg-[#272a33] hover:bg-[#323640] disabled:opacity-40 border border-[#323640] text-[11px] whitespace-nowrap"
+            >
+              Combine
             </button>
             <button
               type="button"
